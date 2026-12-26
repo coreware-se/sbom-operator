@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ckotzbauer/libk8soci/pkg/oci"
+	"github.com/ckotzbauer/sbom-operator/internal"
 	internaloci "github.com/ckotzbauer/sbom-operator/internal/oci"
 	"github.com/ckotzbauer/sbom-operator/internal/syft"
 	"github.com/stretchr/testify/assert"
@@ -166,6 +167,10 @@ func testCyclonedxSbomWithoutPullSecrets(t *testing.T, name, imageID string) {
 }
 
 func TestSyft(t *testing.T) {
+	originalConfig := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = originalConfig })
+	internal.OperatorConfig = &internal.Config{}
+
 	tests := []testData{
 		{
 			image:  "alpine",

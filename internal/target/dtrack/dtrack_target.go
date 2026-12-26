@@ -3,6 +3,7 @@ package dtrack
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,11 +11,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	dtrack "github.com/DependencyTrack/client-go"
-	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/Masterminds/sprig/v3"
+	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/google/uuid"
 	parser "github.com/novln/docker-parser"
 	"github.com/sirupsen/logrus"
@@ -57,7 +60,9 @@ type DependencyTrackTarget struct {
 	wifServiceAccount          string
 	wifJwtHeader               string
 	// session is a pointer, so that the token is not printed with the target (%v).
-	session *sessionCache
+	session     *sessionCache
+	pendingMu   sync.Mutex
+	pendingBOMs map[uuid.UUID]pendingBOM
 }
 
 var jwtHeaderNamePattern = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
@@ -72,12 +77,52 @@ func isReservedJwtHeader(name string) bool {
 const (
 	kubernetesCluster        string = "kubernetes-cluster"
 	sbomOperator             string = "sbom-operator"
+	sbomUploaded             string = "sbom-operator-uploaded"
 	rawImageId               string = "raw-image-id"
+	platformTagKey           string = "platform"
 	sbomScopeTagKey          string = "sbom-scope"
 	podNamespaceTagKey       string = "namespace"
 	deployedStageTagKey      string = "deployed-stage"
 	deploymentTimestampGroup string = "deployment-timestamp"
 )
+
+func dtrackImageKey(imageID, platform string) string {
+	if platform == "" {
+		return imageID
+	}
+	return imageID + "\x00" + platform
+}
+
+func appendPlatformToVersion(name, version, platform string) (string, string) {
+	if platform == "" {
+		return name, version
+	}
+	suffix := strings.NewReplacer("/", "-", ".", "-").Replace(platform)
+	if version == "" {
+		return name, suffix
+	}
+	return name, version + "-" + suffix
+}
+
+func getPlatformTag(tags []dtrack.Tag) string {
+	prefix := platformTagKey + "="
+	for _, tag := range tags {
+		if strings.HasPrefix(tag.Name, prefix) {
+			return strings.TrimPrefix(tag.Name, prefix)
+		}
+	}
+	return ""
+}
+
+func removeTagWithPrefix(tags []dtrack.Tag, prefix string) []dtrack.Tag {
+	filtered := make([]dtrack.Tag, 0, len(tags))
+	for _, tag := range tags {
+		if !strings.HasPrefix(tag.Name, prefix) {
+			filtered = append(filtered, tag)
+		}
+	}
+	return filtered
+}
 
 func NewDependencyTrackTarget(baseUrl, apiKey, podLabelTagMatcher, caCertFile, clientCertFile, clientKeyFile, k8sClusterId string, k8sClusterIdMode string, defaultParentProject string, parentProjectAnnotationKey string, projectNameAnnotationKey string, useShortName bool, manageProjectActiveStatus bool, templateProjectName string, deploymentHistoryEnabled bool) *DependencyTrackTarget {
 	return &DependencyTrackTarget{
@@ -248,31 +293,46 @@ func (g *DependencyTrackTarget) Initialize() error {
 // configured, the cached session is used, or a new one exchanged if it is (about to be)
 // expired or was rejected with 401.
 func (g *DependencyTrackTarget) newClient(ctx context.Context) (*dtrack.Client, error) {
+	client, _, err := g.newClientWithHTTP(ctx)
+	return client, err
+}
+
+func (g *DependencyTrackTarget) newClientWithHTTP(ctx context.Context) (*dtrack.Client, *http.Client, error) {
+	transport := http.DefaultTransport
+	if g.caCertFile != "" {
+		if base, ok := transport.(*http.Transport); ok {
+			transport = base.Clone()
+		}
+	}
+	httpClient := &http.Client{Timeout: dtrack.DefaultTimeout, Transport: transport}
 	if g.wifTokenFile == "" {
-		return dtrack.NewClient(g.baseUrl, g.clientOptions...)
+		options := append([]dtrack.ClientOption{dtrack.WithHttpClient(httpClient)}, g.clientOptions...)
+		client, err := dtrack.NewClient(g.baseUrl, options...)
+		return client, httpClient, err
 	}
 
 	exchanger := newTokenExchanger(g.baseUrl, g.wifTokenFile, g.wifProvider, g.wifServiceAccount)
 	exchanger.jwtHeader = g.wifJwtHeader
 	token, err := g.session.get(ctx, exchanger.Exchange)
 	if err != nil {
-		return nil, fmt.Errorf("workload identity token exchange failed: %w", err)
+		return nil, nil, fmt.Errorf("workload identity token exchange failed: %w", err)
 	}
 
 	base, err := url.Parse(g.baseUrl)
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", internal.ConfigKeyDependencyTrackBaseUrl, err)
+		return nil, nil, fmt.Errorf("invalid %s: %w", internal.ConfigKeyDependencyTrackBaseUrl, err)
 	}
-	transport := http.DefaultTransport
 	if g.wifJwtHeader != "" {
 		transport = &jwtHeaderTransport{header: g.wifJwtHeader, tokenFile: g.wifTokenFile, host: hostPort(base), base: transport}
 	}
 	transport = &sessionInvalidatingTransport{cache: g.session, host: hostPort(base), base: transport}
 	// Must come first: WithBearerToken wraps the transport that is set at that point.
-	options := []dtrack.ClientOption{dtrack.WithHttpClient(&http.Client{Timeout: dtrack.DefaultTimeout, Transport: transport})}
+	httpClient.Transport = transport
+	options := []dtrack.ClientOption{dtrack.WithHttpClient(httpClient)}
 	options = append(options, g.clientOptions...)
 	options = append(options, dtrack.WithBearerToken(token))
-	return dtrack.NewClient(g.baseUrl, options...)
+	client, err := dtrack.NewClient(g.baseUrl, options...)
+	return client, httpClient, err
 }
 
 func (g *DependencyTrackTarget) identifyProjectNameAndVersion(ctx *target.TargetContext) (string, string) {
@@ -318,7 +378,11 @@ func (g *DependencyTrackTarget) identifyProjectNameAndVersion(ctx *target.Target
 		}
 	}
 
-	return projectName, version
+	if ctx.Platform != "" {
+		sum := sha256.Sum256([]byte(ctx.Image.ImageID))
+		version = fmt.Sprintf("%s-image-%x", version, sum)
+	}
+	return appendPlatformToVersion(projectName, version, ctx.Platform)
 }
 
 func (g *DependencyTrackTarget) identifyParentProjectUuid(ctx context.Context, tctx *target.TargetContext, client *dtrack.Client) (*uuid.UUID, error) {
@@ -467,7 +531,6 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 		return fmt.Errorf("%w: media type %s (scope=%s) for Dependency-Track", target.ErrUnsupportedSbom, tctx.Attestation.MediaType, tctx.Attestation.Scope)
 	}
 
-	logrus.Debugf("%v", g)
 	projectName, version := g.identifyProjectNameAndVersion(tctx)
 
 	if tctx.Attestation.Sbom == "" {
@@ -475,7 +538,7 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 		return nil
 	}
 
-	client, err := g.newClient(ctx)
+	client, httpClient, err := g.newClientWithHTTP(ctx)
 	if err != nil {
 		logrus.WithError(err).Errorf("failed to init dtrack client")
 		return err
@@ -484,9 +547,9 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 	// inactive project without re-uploading the SBOM (e.g. a rollback to a
 	// previously deployed image with a matching digest).
 	project, skipUpload := dtrack.Project{}, false
-	if g.manageProjectActiveStatus {
+	if g.manageProjectActiveStatus && tctx.Platform == "" {
 		existing, lookupErr := client.Project.Lookup(ctx, projectName, version)
-		if lookupErr == nil && !existing.Active && getRawImageId(existing.Tags) == tctx.Image.ImageID {
+		if lookupErr == nil && !existing.Active && getRawImageId(existing.Tags) == tctx.Image.ImageID && getPlatformTag(existing.Tags) == tctx.Platform {
 			project = existing
 			skipUpload = true
 			logrus.Infof("Reactivating existing project %s:%s without re-uploading SBOM", projectName, version)
@@ -500,20 +563,33 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 		logrus.WithError(err).Errorf("Could not determine parent project for '%s:%s'", projectName, version)
 		return err
 	}
-	if !skipUpload {
-		logrus.Infof("Sending SBOM to Dependency Track (project=%s, version=%s, parent=%s)", projectName, version, parentUuid)
-		uploadToken, err := client.BOM.PostBom(
-			ctx,
-			dtrack.BOMUploadRequest{ProjectName: projectName, ProjectVersion: version, ParentUUID: parentUuid, AutoCreate: true, BOM: tctx.Attestation.Sbom},
-		)
+	if tctx.Platform != "" {
+		project, err = g.ensurePlatformProject(ctx, client, tctx, projectName, version, parentUuid)
 		if err != nil {
-			logrus.Errorf("Could not upload BOM: %v", err)
 			return err
 		}
-		logrus.Infof("Uploaded SBOM for project '%s:%s' (upload-token=%s)", projectName, version, uploadToken)
+		skipUpload = g.manageProjectActiveStatus && !project.Active && containsTag(project.Tags, sbomUploaded)
+	}
+	if !skipUpload {
+		logrus.Infof("Sending SBOM to Dependency Track (project=%s, version=%s, parent=%s)", projectName, version, parentUuid)
+		request := dtrack.BOMUploadRequest{ProjectName: projectName, ProjectVersion: version, ParentUUID: parentUuid, AutoCreate: true, BOM: tctx.Attestation.Sbom}
+		if tctx.Platform != "" {
+			request = dtrack.BOMUploadRequest{ProjectUUID: &project.UUID, BOM: tctx.Attestation.Sbom}
+		}
+		if tctx.Platform != "" {
+			if err := g.confirmPlatformBOM(ctx, client, httpClient, project.UUID, request); err != nil {
+				return err
+			}
+		} else {
+			if _, err := client.BOM.PostBom(ctx, request); err != nil {
+				logrus.Errorf("Could not upload BOM: %v", err)
+				return err
+			}
+		}
+		logrus.Infof("Uploaded SBOM for project '%s:%s'", projectName, version)
 	}
 
-	if !skipUpload {
+	if !skipUpload && tctx.Platform == "" {
 		project, err = client.Project.Lookup(ctx, projectName, version)
 		if err != nil {
 			logrus.Errorf("Could not find project '%s:%s': %v", projectName, version, err)
@@ -539,7 +615,7 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 	var rawImageIdChanged bool
 	project.Tags, rawImageIdChanged = rotateRawImageIdTag(project.Tags, tctx.Image.ImageID)
 	imageChanged := rawImageIdChanged &&
-		!g.isSharedWithOtherScope(&project, &target.TargetImage{RegistryImage: tctx.Image, Namespace: tctx.Pod.PodNamespace})
+		!g.isSharedWithOtherScope(&project, &target.TargetImage{RegistryImage: tctx.Image, Platform: tctx.Platform, Namespace: tctx.Pod.PodNamespace})
 
 	clusterId := g.k8sClusterId
 	if g.isNamespaceMode() {
@@ -573,6 +649,13 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 
 	if !containsTag(project.Tags, sbomOperator) {
 		project.Tags = append(project.Tags, dtrack.Tag{Name: sbomOperator})
+	}
+	if tctx.Platform != "" {
+		if !containsTag(project.Tags, sbomUploaded) {
+			project.Tags = append(project.Tags, dtrack.Tag{Name: sbomUploaded})
+		}
+		project.Tags = removeTagWithPrefix(project.Tags, platformTagKey+"=")
+		project.Tags = append(project.Tags, dtrack.Tag{Name: platformTagKey + "=" + tctx.Platform})
 	}
 	if g.deploymentHistoryEnabled {
 		deployedStageTag := deployedStageTagKey + "=" + clusterId
@@ -611,7 +694,11 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 
 	if g.manageProjectActiveStatus {
 		project.Active = true
-		project.IsLatest = dtrack.OptionalBoolOf(true)
+		if tctx.Platform == "" {
+			project.IsLatest = dtrack.OptionalBoolOf(true)
+		} else {
+			project.IsLatest = nil
+		}
 	}
 
 	// With deployment history or active-status management the update is essential: a stale
@@ -633,21 +720,108 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 	}
 	if err != nil {
 		logrus.WithError(err).Errorf("Could not update project '%s:%s'", project.Name, project.Version)
-		if g.deploymentHistoryEnabled || g.manageProjectActiveStatus {
+		if g.deploymentHistoryEnabled || g.manageProjectActiveStatus || tctx.Platform != "" {
 			return err
 		}
 	}
 
-	if g.manageProjectActiveStatus {
-		g.deactivateSiblingVersions(ctx, client, &project, tctx.Image, tctx.Pod, tctx.PodCreationTime)
+	if g.manageProjectActiveStatus && tctx.Platform == "" {
+		g.deactivateSiblingVersionsForPlatform(ctx, client, &project, tctx.Image, tctx.Platform, tctx.Pod, tctx.PodCreationTime)
 	}
 
-	return g.addProjectToCache(ctx, tctx.Pod.PodNamespace, tctx.Image.ImageID, project)
+	if err := g.addProjectToCacheForPlatform(ctx, tctx.Pod.PodNamespace, tctx.Image.ImageID, tctx.Platform, project); err != nil {
+		return err
+	}
+	if tctx.Platform != "" && !skipUpload {
+		g.forgetPendingBOM(project.UUID)
+	}
+	return nil
+}
+
+// ensurePlatformProject creates ownership tags together with the project, before any BOM upload.
+func (g *DependencyTrackTarget) ensurePlatformProject(ctx context.Context, client *dtrack.Client, tctx *target.TargetContext, name, version string, parent *uuid.UUID) (dtrack.Project, error) {
+	if strings.TrimSpace(g.k8sClusterId) == "" || (g.k8sClusterIdMode != "tag" && g.k8sClusterIdMode != "tag-namespace" && g.k8sClusterIdMode != "prefix") {
+		return dtrack.Project{}, fmt.Errorf("a non-empty Kubernetes cluster ID and tag or prefix mode are required for platform-specific Dependency-Track projects")
+	}
+	project, err := client.Project.Lookup(ctx, name, version)
+	if err != nil {
+		var apiErr *dtrack.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			return dtrack.Project{}, fmt.Errorf("lookup Dependency-Track project %s:%s: %w", name, version, err)
+		}
+		clusterID := g.k8sClusterId
+		if g.isNamespaceMode() {
+			clusterID += "/" + tctx.Pod.PodNamespace
+		}
+		project = dtrack.Project{
+			Name: name, Version: version, Active: true,
+			Tags: []dtrack.Tag{
+				{Name: sbomOperator},
+				{Name: rawImageId + "=" + tctx.Image.ImageID},
+				{Name: platformTagKey + "=" + tctx.Platform},
+			},
+		}
+		if g.isTagMode() {
+			project.Tags = append(project.Tags, dtrack.Tag{Name: kubernetesCluster + "=" + clusterID})
+			if !g.isNamespaceMode() {
+				project.Tags = append(project.Tags, dtrack.Tag{Name: podNamespaceTagKey + "=" + tctx.Pod.PodNamespace})
+			}
+		}
+		if parent != nil {
+			project.ParentRef = &dtrack.ParentRef{UUID: *parent}
+		}
+		project, err = client.Project.Create(ctx, project)
+		if err != nil {
+			return dtrack.Project{}, fmt.Errorf("create Dependency-Track project %s:%s: %w", name, version, err)
+		}
+	}
+
+	if project.UUID == uuid.Nil {
+		return dtrack.Project{}, fmt.Errorf("Dependency-Track project %s:%s has no UUID", name, version)
+	}
+	projectUUID := project.UUID
+	project, err = client.Project.Get(ctx, projectUUID)
+	if err != nil {
+		return dtrack.Project{}, fmt.Errorf("read Dependency-Track project %s:%s: %w", name, version, err)
+	}
+	if project.UUID != projectUUID || project.Name != name || project.Version != version ||
+		getRawImageId(project.Tags) != tctx.Image.ImageID ||
+		getPlatformTag(project.Tags) != tctx.Platform || !containsTag(project.Tags, sbomOperator) ||
+		!g.projectBelongsToCluster(&project) {
+		return dtrack.Project{}, fmt.Errorf("Dependency-Track project %s:%s is not owned by this operator for image %s and platform %s", name, version, tctx.Image.ImageID, tctx.Platform)
+	}
+	if (parent == nil && project.ParentRef != nil) ||
+		(parent != nil && (project.ParentRef == nil || project.ParentRef.UUID != *parent)) {
+		return dtrack.Project{}, fmt.Errorf("Dependency-Track project %s:%s has a different parent", name, version)
+	}
+	return project, nil
+}
+
+func (g *DependencyTrackTarget) projectBelongsToCluster(project *dtrack.Project) bool {
+	if g.k8sClusterId == "" {
+		return false
+	}
+	if g.isPrefixMode() {
+		return strings.HasPrefix(project.Name, g.k8sClusterId+"-")
+	}
+	if g.isTagMode() {
+		expected := kubernetesCluster + "=" + g.k8sClusterId
+		for _, tag := range project.Tags {
+			if tag.Name == expected || (g.isNamespaceMode() && strings.HasPrefix(tag.Name, expected+"/") && len(tag.Name) > len(expected)+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // addProjectToCache ensures g.imageProjectMap is initialized, evicts any stale
 // digest entries for the same projectUUID within the same namespace, and inserts (imageId, namespace, project.UUID).
-func (g *DependencyTrackTarget) addProjectToCache(ctx context.Context, namespace string, imageId string, project dtrack.Project) error {
+func (g *DependencyTrackTarget) addProjectToCache(ctx context.Context, namespace, imageId string, project dtrack.Project) error {
+	return g.addProjectToCacheForPlatform(ctx, namespace, imageId, "", project)
+}
+
+func (g *DependencyTrackTarget) addProjectToCacheForPlatform(ctx context.Context, namespace, imageId, platform string, project dtrack.Project) error {
 	if g.imageProjectMap == nil {
 		// prepopulate imageProjectMap
 		if _, err := g.LoadImages(ctx); err != nil {
@@ -655,16 +829,17 @@ func (g *DependencyTrackTarget) addProjectToCache(ctx context.Context, namespace
 		}
 	}
 
-	g.evictStaleProjectDigests(namespace, imageId, project.UUID)
-	g.putProjectInCache(namespace, imageId, project.UUID)
+	key := dtrackImageKey(imageId, platform)
+	g.evictStaleProjectDigests(namespace, key, project.UUID)
+	g.putProjectInCache(namespace, key, project.UUID)
 	return nil
 }
 
 // evictStaleProjectDigests removes stale digest entries for projectUUID within
 // the same namespace when a mutable version (e.g. SNAPSHOT) moves to a new digest.
-func (g *DependencyTrackTarget) evictStaleProjectDigests(namespace string, currentImageId string, projectUUID uuid.UUID) {
-	for oldImageId, nsMap := range g.imageProjectMap {
-		if oldImageId == currentImageId {
+func (g *DependencyTrackTarget) evictStaleProjectDigests(namespace string, currentImageKey string, projectUUID uuid.UUID) {
+	for oldImageKey, nsMap := range g.imageProjectMap {
+		if oldImageKey == currentImageKey {
 			continue
 		}
 		if projects, ok := nsMap[namespace]; ok {
@@ -672,7 +847,7 @@ func (g *DependencyTrackTarget) evictStaleProjectDigests(namespace string, curre
 			if len(projects) == 0 {
 				delete(nsMap, namespace)
 				if len(nsMap) == 0 {
-					delete(g.imageProjectMap, oldImageId)
+					delete(g.imageProjectMap, oldImageKey)
 				}
 			}
 		}
@@ -684,13 +859,17 @@ func (g *DependencyTrackTarget) putProjectInCache(namespace string, imageId stri
 	if g.imageProjectMap == nil {
 		g.imageProjectMap = make(map[string]map[string]map[uuid.UUID]struct{})
 	}
-	if _, ok := g.imageProjectMap[imageId]; !ok {
-		g.imageProjectMap[imageId] = make(map[string]map[uuid.UUID]struct{})
+	putProjectInMap(g.imageProjectMap, namespace, imageId, projectUUID)
+}
+
+func putProjectInMap(projectMap map[string]map[string]map[uuid.UUID]struct{}, namespace, imageId string, projectUUID uuid.UUID) {
+	if _, ok := projectMap[imageId]; !ok {
+		projectMap[imageId] = make(map[string]map[uuid.UUID]struct{})
 	}
-	if _, ok := g.imageProjectMap[imageId][namespace]; !ok {
-		g.imageProjectMap[imageId][namespace] = make(map[uuid.UUID]struct{})
+	if _, ok := projectMap[imageId][namespace]; !ok {
+		projectMap[imageId][namespace] = make(map[uuid.UUID]struct{})
 	}
-	g.imageProjectMap[imageId][namespace][projectUUID] = struct{}{}
+	projectMap[imageId][namespace][projectUUID] = struct{}{}
 }
 
 // TemplateData holds the context fields exposed to project name templates.
@@ -704,6 +883,7 @@ type TemplateData struct {
 	Tag               string
 	Digest            string
 	ExplicitDigest    bool
+	Platform          string
 	Namespace         string // Helpful for cluster-wide templates!
 	PredefinedName    string
 	PredefinedVersion string
@@ -796,6 +976,7 @@ func extractTemplateData(ctx *target.TargetContext, containers []*kubernetes.Con
 		Tag:               tag,
 		Digest:            digest,
 		ExplicitDigest:    explicitDigest,
+		Platform:          ctx.Platform,
 		Namespace:         namespace,
 		PredefinedName:    predefinedName,
 		PredefinedVersion: predefinedVersion,
@@ -929,13 +1110,8 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 		return nil, err
 	}
 
-	// Always rebuild the imageProjectMap from DT state. Previously the map was
-	// only initialised when nil, so entries accumulated across reconcile cycles.
-	// After a pod/image update, stale `digest -> UUID` entries kept pointing at
-	// UUIDs of still-live projects (because rotation of raw-image-id was broken,
-	// see ProcessSbom). That caused `Remove()` to operate on live projects.
-	// Resetting here guarantees the map mirrors the current DT state.
-	g.imageProjectMap = make(map[string]map[string]map[uuid.UUID]struct{})
+	// Publish only a complete inventory; a failed page must not replace the cache.
+	projectMap := make(map[string]map[string]map[uuid.UUID]struct{})
 
 	var (
 		pageNumber = 1
@@ -966,6 +1142,7 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 			sbomOperatorPropFound := false
 			imageRelatesToCluster := false
 			imageId = ""
+			platform := ""
 			var namespaces []string
 
 			if g.isPrefixMode() {
@@ -1006,9 +1183,19 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 				if strings.HasPrefix(tag.Name, rawImgPrefix) {
 					imageId = strings.TrimPrefix(tag.Name, rawImgPrefix)
 				}
+
+				if strings.HasPrefix(tag.Name, platformTagKey+"=") {
+					platform = strings.TrimPrefix(tag.Name, platformTagKey+"=")
+				}
 			}
 
-			if imageRelatesToCluster && sbomOperatorPropFound && len(imageId) > 0 {
+			if imageRelatesToCluster && sbomOperatorPropFound && containsTag(project.Tags, sbomUploaded) && len(imageId) > 0 && platform != "" {
+				parsedPlatform, err := stereoscopeimage.NewPlatform(platform)
+				if err != nil {
+					logrus.WithError(err).Warnf("Skipping Dependency-Track project %s:%s with invalid platform tag", project.Name, project.Version)
+					continue
+				}
+				platform = parsedPlatform.String()
 				if !g.isNamespaceMode() && len(namespaces) == 0 {
 					namespaces = []string{""}
 				}
@@ -1022,9 +1209,10 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 
 					images = append(images, &target.TargetImage{
 						RegistryImage: &libk8s.RegistryImage{ImageID: imageId},
+						Platform:      platform,
 						Namespace:     ns,
 					})
-					g.putProjectInCache(ns, imageId, project.UUID)
+					putProjectInMap(projectMap, ns, dtrackImageKey(imageId, platform), project.UUID)
 				}
 			}
 		}
@@ -1036,11 +1224,13 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 		pageNumber++
 	}
 
+	g.imageProjectMap = projectMap
 	return images, nil
 }
 
 func (g *DependencyTrackTarget) projectDeleted(project *dtrack.Project, img *target.TargetImage) {
-	nsMap, ok := g.imageProjectMap[img.ImageID]
+	imageKey := dtrackImageKey(img.ImageID, img.Platform)
+	nsMap, ok := g.imageProjectMap[imageKey]
 	if !ok {
 		return
 	}
@@ -1054,7 +1244,7 @@ func (g *DependencyTrackTarget) projectDeleted(project *dtrack.Project, img *tar
 			}
 		}
 		if len(nsMap) == 0 {
-			delete(g.imageProjectMap, img.ImageID)
+			delete(g.imageProjectMap, imageKey)
 		}
 		return
 	}
@@ -1064,7 +1254,7 @@ func (g *DependencyTrackTarget) projectDeleted(project *dtrack.Project, img *tar
 		if len(projects) == 0 {
 			delete(nsMap, img.Namespace)
 			if len(nsMap) == 0 {
-				delete(g.imageProjectMap, img.ImageID)
+				delete(g.imageProjectMap, imageKey)
 			}
 		}
 	}
@@ -1084,17 +1274,19 @@ func (g *DependencyTrackTarget) removeOrDeactivate(ctx context.Context, images [
 		return err
 	}
 
+	var cleanupErrors []error
 	for _, img := range images {
+		imageKey := dtrackImageKey(img.ImageID, img.Platform)
 		var projects map[uuid.UUID]struct{}
 		if img.Namespace == "" {
 			projects = make(map[uuid.UUID]struct{})
-			for _, nsProjects := range g.imageProjectMap[img.ImageID] {
+			for _, nsProjects := range g.imageProjectMap[imageKey] {
 				for projectUUID := range nsProjects {
 					projects[projectUUID] = struct{}{}
 				}
 			}
 		} else {
-			projects = g.imageProjectMap[img.ImageID][img.Namespace]
+			projects = g.imageProjectMap[imageKey][img.Namespace]
 		}
 
 		for projectUUID := range projects {
@@ -1104,7 +1296,7 @@ func (g *DependencyTrackTarget) removeOrDeactivate(ctx context.Context, images [
 			}
 			project, err := client.Project.Get(ctx, projectUUID)
 			if err != nil {
-				logrus.Errorf("Could not load project: %v", err)
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("load Dependency-Track project %s: %w", projectUUID, err))
 				continue
 			}
 
@@ -1121,11 +1313,13 @@ func (g *DependencyTrackTarget) removeOrDeactivate(ctx context.Context, images [
 				}
 			}
 
-			_ = g.handleProjectDeactivation(ctx, client, &project, img, remove)
+			if err := g.handleProjectDeactivation(ctx, client, &project, img, remove); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("clean up Dependency-Track project %s: %w", projectUUID, err))
+			}
 		}
 	}
 
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 func (g *DependencyTrackTarget) Remove(ctx context.Context, images []*target.TargetImage) error {
@@ -1148,6 +1342,10 @@ func (g *DependencyTrackTarget) ShouldDeactivateOrphans() bool {
 // running version stays active. replacedAt is when the new version started running (creation time
 // of its pod); it ends the deployment interval of the replaced versions. Zero means unknown.
 func (g *DependencyTrackTarget) deactivateSiblingVersions(ctx context.Context, client *dtrack.Client, project *dtrack.Project, img *libk8s.RegistryImage, pod *kubernetes.PodInfo, replacedAt time.Time) {
+	g.deactivateSiblingVersionsForPlatform(ctx, client, project, img, "", pod, replacedAt)
+}
+
+func (g *DependencyTrackTarget) deactivateSiblingVersionsForPlatform(ctx context.Context, client *dtrack.Client, project *dtrack.Project, img *libk8s.RegistryImage, platform string, pod *kubernetes.PodInfo, replacedAt time.Time) {
 	if project.ParentRef == nil {
 		return
 	}
@@ -1171,7 +1369,7 @@ func (g *DependencyTrackTarget) deactivateSiblingVersions(ctx context.Context, c
 		if !sibling.Active {
 			continue
 		}
-		_ = g.handleProjectDeactivation(ctx, client, &sibling, &target.TargetImage{RegistryImage: img, Namespace: pod.PodNamespace, RemovedAt: replacedAt}, false)
+		_ = g.handleProjectDeactivation(ctx, client, &sibling, &target.TargetImage{RegistryImage: img, Platform: platform, Namespace: pod.PodNamespace, RemovedAt: replacedAt}, false)
 	}
 }
 
@@ -1290,6 +1488,15 @@ func (g *DependencyTrackTarget) getRepoWithVersion(ctx *target.TargetContext, us
 // and persists the updated tags. If no other clusters are referencing the
 // project anymore, it patches the project to be inactive (and not latest).
 func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, client *dtrack.Client, project *dtrack.Project, img *target.TargetImage, deleteProject bool) error {
+	owned := g.ownsProjectInScope(project, img)
+	if img.Platform == "" && !deleteProject {
+		owned = containsTag(project.Tags, sbomOperator) && g.projectBelongsToCluster(project)
+	}
+	if !owned {
+		logrus.Debugf("Skipping cleanup of Dependency-Track project '%s:%s' because it is not owned in platform %s", project.Name, project.Version, img.Platform)
+		return nil
+	}
+
 	podNsPrefix := podNamespaceTagKey + "="
 	clusterPrefix := kubernetesCluster + "="
 
@@ -1336,7 +1543,6 @@ func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, c
 		return nil
 	}
 
-	g.projectDeleted(project, img)
 	// 2. Fast exit if the project is completely orphaned and should be deleted
 	// (runs even if the project was already marked inactive in Dependency-Track)
 	if !stillInUse && deleteProject {
@@ -1345,6 +1551,7 @@ func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, c
 			logrus.WithError(err).Warnf("Project could not be deleted '%s:%s'", project.Name, project.Version)
 			return err
 		}
+		g.projectDeleted(project, img)
 		return nil
 	}
 
@@ -1381,7 +1588,34 @@ func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, c
 		}
 	}
 
+	g.projectDeleted(project, img)
 	return nil
+}
+
+func (g *DependencyTrackTarget) ownsProjectInScope(project *dtrack.Project, img *target.TargetImage) bool {
+	if !containsTag(project.Tags, sbomOperator) || img.Platform == "" || getPlatformTag(project.Tags) != img.Platform ||
+		img.ImageID == "" || getRawImageId(project.Tags) != img.ImageID || g.k8sClusterId == "" {
+		return false
+	}
+	if g.isPrefixMode() {
+		return strings.HasPrefix(project.Name, g.k8sClusterId+"-")
+	}
+	if !g.isTagMode() {
+		return false
+	}
+
+	expectedClusterId := g.k8sClusterId
+	if g.isNamespaceMode() {
+		expectedClusterId += "/" + img.Namespace
+	}
+	if !containsTag(project.Tags, kubernetesCluster+"="+expectedClusterId) {
+		return false
+	}
+	if !g.isNamespaceMode() && img.Namespace != "" &&
+		!containsTag(project.Tags, podNamespaceTagKey+"="+img.Namespace) {
+		return false
+	}
+	return true
 }
 
 // isSharedWithOtherScope reports whether the project is tagged for a cluster (or, in
@@ -1425,7 +1659,7 @@ func (g *DependencyTrackTarget) isStillUsedInOtherNamespace(project *dtrack.Proj
 		}
 	}
 
-	for ns, nsImages := range g.imageProjectMap[img.ImageID] {
+	for ns, nsImages := range g.imageProjectMap[dtrackImageKey(img.ImageID, img.Platform)] {
 		if ns != img.Namespace {
 			if _, exists := nsImages[project.UUID]; exists {
 				return true

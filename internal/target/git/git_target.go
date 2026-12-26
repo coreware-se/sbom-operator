@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/anchore/stereoscope/pkg/image"
 	"github.com/ckotzbauer/libk8soci/pkg/git"
 	libk8s "github.com/ckotzbauer/libk8soci/pkg/oci"
 	"github.com/ckotzbauer/sbom-operator/internal"
@@ -68,11 +69,14 @@ func (g *GitTarget) Initialize() error {
 
 func (g *GitTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext) error {
 	imageID := tctx.Image.ImageID
-	filePath := g.ImageIDToFilePath(imageID)
+	filePath, err := g.imagePlatformFilePath(imageID, tctx.Platform)
+	if err != nil {
+		return err
+	}
 
 	dir := filepath.Dir(filePath)
 	/* #nosec */
-	err := os.MkdirAll(dir, 0777)
+	err = os.MkdirAll(dir, 0777)
 	if err != nil {
 		logrus.WithError(err).Error("Directory could not be created")
 		return err
@@ -82,6 +86,7 @@ func (g *GitTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext)
 	err = os.WriteFile(filePath, []byte(tctx.Attestation.Sbom), 0640)
 	if err != nil {
 		logrus.WithError(err).Error("SBOM could not be saved")
+		return err
 	}
 
 	return g.gitAccount.CommitAll(g.workingTree, fmt.Sprintf("Created new SBOM for image %s", imageID))
@@ -96,7 +101,7 @@ func (g *GitTarget) LoadImages(ctx context.Context) ([]*target.TargetImage, erro
 	err := filepath.Walk(basePath, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			logrus.WithError(err).Errorf("An error occurred while processing %s", p)
-			return nil
+			return err
 		}
 
 		if info.IsDir() {
@@ -110,8 +115,17 @@ func (g *GitTarget) LoadImages(ctx context.Context) ([]*target.TargetImage, erro
 
 		if filepath.Base(p) == fileName {
 			sbomPath, _ := filepath.Rel(basePath, p)
-			s := filepath.Dir(sbomPath)
-			images = append(images, &target.TargetImage{RegistryImage: &libk8s.RegistryImage{ImageID: strings.Replace(s, "/sha256_", "@sha256:", 1)}})
+			s := filepath.ToSlash(filepath.Dir(sbomPath))
+			sep := strings.LastIndex(s, "/_platform/")
+			if sep < 0 {
+				return nil
+			}
+			id, platform := s[:sep], s[sep+len("/_platform/"):]
+			parsed, err := image.NewPlatform(platform)
+			if err != nil || parsed.String() != platform {
+				return fmt.Errorf("invalid platform in SBOM path %q", p)
+			}
+			images = append(images, &target.TargetImage{RegistryImage: &libk8s.RegistryImage{ImageID: strings.Replace(id, "/sha256_", "@sha256:", 1)}, Platform: platform})
 		}
 
 		return nil
@@ -127,7 +141,10 @@ func (g *GitTarget) LoadImages(ctx context.Context) ([]*target.TargetImage, erro
 
 func (g *GitTarget) Remove(ctx context.Context, images []*target.TargetImage) error {
 	logrus.Debug("Start to remove old SBOMs")
-	sbomFiles := g.mapToFiles(images)
+	sbomFiles, err := g.mapToFiles(images)
+	if err != nil {
+		return err
+	}
 
 	for _, f := range sbomFiles {
 		rel, _ := filepath.Rel(g.workingTree, f)
@@ -140,7 +157,7 @@ func (g *GitTarget) Remove(ctx context.Context, images []*target.TargetImage) er
 		}
 	}
 
-	err := g.gitAccount.CommitAndPush(g.workingTree, "Deleted old SBOMs")
+	err = g.gitAccount.CommitAndPush(g.workingTree, "Deleted old SBOMs")
 	if err != nil {
 		logrus.WithError(err).Error("Could not commit SBOM removal to git")
 		return err
@@ -149,13 +166,32 @@ func (g *GitTarget) Remove(ctx context.Context, images []*target.TargetImage) er
 	return nil
 }
 
-func (g *GitTarget) mapToFiles(allImages []*target.TargetImage) []string {
+func (g *GitTarget) mapToFiles(allImages []*target.TargetImage) ([]string, error) {
 	paths := []string{}
 	for _, img := range allImages {
-		paths = append(paths, g.ImageIDToFilePath(img.ImageID))
+		if img.Platform == "" {
+			return nil, fmt.Errorf("cannot remove legacy SBOM without a platform")
+		}
+		file, err := g.imagePlatformFilePath(img.ImageID, img.Platform)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, file)
 	}
 
-	return paths
+	return paths, nil
+}
+
+func (g *GitTarget) imagePlatformFilePath(id, platform string) (string, error) {
+	base := g.ImageIDToFilePath(id)
+	if platform == "" {
+		return base, nil
+	}
+	parsed, err := image.NewPlatform(platform)
+	if err != nil || parsed.String() != platform {
+		return "", fmt.Errorf("invalid platform %q", platform)
+	}
+	return filepath.Join(filepath.Dir(base), "_platform", filepath.FromSlash(platform), filepath.Base(base)), nil
 }
 
 func (g *GitTarget) ImageIDToFilePath(id string) string {

@@ -66,18 +66,29 @@ All parameters are cli-flags. The flags can be configured as args or as environm
 | `ignore-annotations` | `false` | `false` | Force analyzing of all images, including those from annotated pods. |
 | `format` | `false` | `json` | SBOM-Format. (One of `json`, `syftjson`, `cyclonedxjson`, `spdxjson`, `github`, `githubjson`, `cyclonedx`, `cyclone`, `cyclonedxxml`, `spdx`, `spdxtv`, `spdxtagvalue`, `text`, `table`) |
 | `format-version` | `false` | *(see below)* | SBOM-Format-Version. Overrides the Syft encoder specification version for version-aware families (`cyclonedxjson`, `cyclonedxxml`, `spdxjson`, `spdxtagvalue`). Flag can be set via `SBOM_FORMAT_VERSION` env var or `formatVersion` in YAML. See [Format Versions](#format-versions) for the complete supported-matrix. |
-| `targets` | `false` | `git` | Comma-delimited list of targets to sent the generated SBOMs to. Possible targets `git`, `dtrack`, `oci`, `configmap`. Ignored with a `job-image` |
+| `targets` | `false` | `git` | Comma-delimited list of targets to send generated SBOMs to: `git`, `dtrack`, `oci`, `configmap`. |
 | `pod-label-selector` | `false` | `""` | Kubernetes Label-Selector for pods. |
 | `namespace-label-selector` | `false` | `""` | Kubernetes Label-Selector for namespaces. |
-| `namespaces` | `false` | `[]` | Kubernetes namespaces to scan (comma-delimited or flag used multiple times, env `SBOM_NAMESPACES`). With this option the operator needs permissions only in these namespaces, see [Restrict to namespaces](#restrict-to-namespaces). Cannot be combined with `namespace-label-selector`. |
+| `namespaces` | `false` | `[]` | Kubernetes namespaces to scan (comma-delimited or flag used multiple times, env `SBOM_NAMESPACES`). Namespaced permissions are restricted to these namespaces; node `get` remains cluster-scoped. See [Restrict to namespaces](#restrict-to-namespaces). Cannot be combined with `namespace-label-selector`. |
 | `fallback-pull-secret` | `false` | `""` | Kubernetes Pull-Secret Name to load as a fallback when all others fail (must be in the same namespace as the sbom-operator) |
 | `registry-proxy` | `false` | `[]` | Proxy-Registry-Hosts to use. Flag can be used multiple times. Value-Mapping e.g. `docker.io=ghcr.io` |
-| `delete-orphan-images` | `false` | `true` | Delete orphan images automatically |
+| `delete-orphan-images` | `false` | `false` | Delete orphan images automatically. Enable only after verifying inventory completeness and ownership. |
 | `strip-cpes` | `false` | `false` | Strip CPE attributes from all components in generated SBOMs (Syft-JSON `cpes`, CycloneDX `cpe`). Disables Syft CPE generation and removes cataloger-sourced CPEs. Flag can be set via `SBOM_STRIP_CPES` env var or `stripCpes` in YAML. |
 | `fetch-oci-attestations` | `false` | `false` | Fetch SBOMs from OCI attestations via cosign (Main SBOM of image & optional configured additional SBOMs). In case main SBOM from image can't be found, falls back to syft generation. Flag can be set via `FETCH_OCI_ATTESTATIONS` env var or `fetchOciAttestations` in YAML. |
 | `insecure-http-registry` | `false` | `false` | Use HTTP instead of HTTPS for any connection to registry (downloading of attestation/image). Useful for development purposes. Flag can be set via `INSECURE_HTTP_REGISTRY` env var or `insecureHttpRegistry` in YAML. |
 | `anonymous-registries` | `false` | `[]` | Registry hosts (e.g. `gitlab.example.com`) scanned anonymously — pull-secret credentials are ignored for these hosts, so no Authorization header is sent to the registry's auth realm. Useful for anonymous-readable GitLab projects. Flag can be set via `SBOM_ANONYMOUS_REGISTRIES` env var or `anonymousRegistries` in YAML. |
-| `retry-interval` | `false` | `5m` | Interval at which pods with failed scans/uploads are retried in informer mode. `0s` disables retries. Flag can be set via `SBOM_RETRY_INTERVAL` env var or `retryInterval` in YAML. |
+| `retry-interval` | `false` | `5m` | Interval at which pods with failed scans/uploads are retried in informer mode. When annotations are ignored, successful image/platform/namespace combinations are tracked in memory, but running containers still require registry verification on retries. `0s` disables retries. Flag can be set via `SBOM_RETRY_INTERVAL` env var or `retryInterval` in YAML. |
+| `node-evidence-ssh-user` | `false` | `""` | SSH user for optional node evidence. Requires all three SSH settings below. |
+| `node-evidence-ssh-key-file` | `false` | `""` | Path to an unencrypted SSH private key file for node evidence. |
+| `node-evidence-ssh-known-hosts-file` | `false` | `""` | Path to a trusted known-hosts file used to verify node SSH host keys. |
+| `node-evidence-ssh-hosts` | `false` | `[]` | Explicit `node-name=host:port` mappings for node evidence. Unlisted nodes are never contacted. |
+| `node-evidence-agent-cert-file` | `false` | `""` | Operator client certificate for the experimental node agent. Requires the agent key, CA and namespace below. |
+| `node-evidence-agent-key-file` | `false` | `""` | Operator client private key for the experimental node agent. |
+| `node-evidence-agent-ca-file` | `false` | `""` | CA used to verify node agent certificates. |
+| `node-evidence-agent-namespace` | `false` | `""` | Namespace in which to discover ready node agent pods. |
+| `node-evidence-agent-service-account` | `false` | `""` | Service account for experimental pod-bound agent identity; requires all three identity settings. |
+| `node-evidence-agent-daemonset` | `false` | `""` | DaemonSet name for experimental pod-bound agent identity. |
+| `node-evidence-agent-cluster-domain` | `false` | `""` | Cluster DNS domain used by the pod certificate signer for experimental pod-bound agent identity. |
 | `reconcile-interval` | `false` | `0s` | Interval at which running pods are reconciled against configured targets to heal external drift (e.g. externally deactivated or deleted projects) in informer mode. `0s` disables periodic reconciliation. Flag can be set via `SBOM_RECONCILE_INTERVAL` env var or `reconcileInterval` in YAML. |
 | `syft-catalogers` | `false` | `[]` | Configure Syft cataloger selection expressions (comma-separated). Supports exact selection (`golang,javascript`), adding (`+sbom-cataloger`), and removing (`-java-archive-cataloger`) catalogers. |
 | `syft-catalogers-scope-rules` | `false` | `[]` | Mapping rules to select Syft catalogers based on OCI attestation scopes using contains logic (format: `scope-substring:cataloger1,cataloger2`). |
@@ -85,7 +96,9 @@ All parameters are cli-flags. The flags can be configured as args or as environm
 
 ### Fetching SBOM from OCI
 
-When the `--fetch-oci-attestations` flag (`FETCH_OCI_ATTESTATIONS=true`) is enabled, `sbom-operator` queries the OCI registry for existing SBOMs or in-toto attestations attached to the container image before falling back to a local Syft scan.
+Platform-aware scans always use Syft. Existing whole-image OCI attestations are not used because their applicability to the pod's platform cannot be established.
+
+The following describes the upstream attestation discovery behavior; it is not used for platform-aware pod scans.
 If a target can't If a target does not support the format of a fetched SBOM (e.g. Dependency-Track only accepts CycloneDX), `sbom-operator` first tries to convert it into a format accepted by that target. If conversion fails for a whole-image (`all`-scope) SBOM, it falls back to generating an SBOM with Syft in the format configured via `--format`.
 
 #### Supported Formats & Discovery Mechanisms
@@ -266,8 +279,7 @@ All options from [github.com/robfig/cron](https://github.com/robfig/cron) are al
 ### Real-Time
 
 When you omit the `cron` flag, the operator uses a Cache-Informer to process changed pods immediately. In this mode there's also
-a one-time analysis at startup to sync the targets with the actual cluster-state. If you configured a job-image there's no initial
-startup sync.
+a one-time analysis at startup to sync the targets with the actual cluster-state.
 
 ### Restrict to namespaces
 
@@ -281,7 +293,7 @@ namespaces:
 ```
 
 The operator starts one pod informer per namespace (informer mode) or lists the pods of these namespaces (cron mode).
-It does not call the namespaces API at all, so a `Role` and `RoleBinding` in each namespace is enough:
+It does not call the namespaces API. A `Role` and `RoleBinding` in each namespace are needed for namespaced resources:
 
 | Resource | Verbs | Needed for |
 | --- | --- | --- |
@@ -289,15 +301,14 @@ It does not call the namespaces API at all, so a `Role` and `RoleBinding` in eac
 | `secrets` | `get` | Image-Pull-Secrets (also in the operator namespace for `fallback-pull-secret`) |
 | `replicasets` (`apps`) | `get` | Release timestamp of the Dependency-Track target (optional, falls back to the pod time) |
 
+In addition, a cluster-scoped `ClusterRole` and `ClusterRoleBinding` must allow `get` on `nodes`; the operator reads the assigned node's OS and architecture before scanning each pod. Pods with an unknown platform are not scanned, and incomplete inventories prevent orphan cleanup.
+
 At startup the operator checks every configured namespace and exits with a clear error otherwise, instead of retrying
 forbidden requests: pods must be listable, and in informer mode watchable; the `update` permission on pods is verified with a
 `SelfSubjectAccessReview` (skipped with a warning if the operator may not create reviews). If the operator can also read
 namespaces, a namespace that does not exist (typo) is reported, too. In cron mode the check runs at startup and before every
 run; if it fails, the run is skipped, so that a namespace that can not be listed does not look like a namespace without pods.
 The `configmap` target lists ConfigMaps cluster-wide and cannot be used with namespace-only permissions.
-
-With `--job-image` the operator additionally needs `create` on `secrets` and `jobs` and `get` on `jobs` in its own namespace
-(`POD_NAMESPACE`), regardless of `namespaces`.
 
 Pull secrets are read from the pods' `imagePullSecrets`. Secrets of a `ServiceAccount` are already copied into the pod spec
 by Kubernetes, so no permission on `serviceaccounts` is needed.
@@ -307,7 +318,7 @@ by Kubernetes, so no permission on `serviceaccounts` is needed.
 > in the target that belongs to it is removed or deactivated. Check the namespace names, and disable the cleanup
 > (`delete-orphan-images=false`, without `dtrack-manage-project-active-status`) if the target must never lose data.
 
-> **Several operators with a shared target:** The orphan cleanup (`delete-orphan-images`, enabled by default, and
+> **Several operators with a shared target:** The orphan cleanup (`delete-orphan-images` and
 > `dtrack-manage-project-active-status`) removes or deactivates everything in the target that is not running in the
 > namespaces of the operator. If several operator instances, each with its own `namespaces`, write into the same
 > Dependency-Track instance or Git path with the same `kubernetes-cluster-id`, they remove each other's projects and
@@ -331,9 +342,53 @@ those scenarios.
 
 ## Targets
 
-It is possible to store the generated SBOMs to different targets (even multple at once). All targets are using Syft as analyzer.
-If you want to use another tool to analyze your images, then have a look at the [Job image](#job-images) section. Images which are
-not present in the cluster anymore are removed from the configured targets (except for the OCI-Target).
+It is possible to store the generated SBOMs to multiple targets. All targets use Syft. Images no longer present in the cluster are removed only if orphan deletion is enabled (the OCI target does not remove them).
+
+SBOMs are keyed by image ID and the verified platform of each running container, which can differ from its node's architecture. Existing pod annotations without a platform are rescanned. Git stores variants below `_platform/<os>/<arch>[/<variant>]`, OCI uses a platform-specific tag, and ConfigMaps record a platform annotation. Legacy Git files and ConfigMaps without a platform are not automatically removed.
+
+Only currently running containers, including running init and ephemeral containers, are counted as active; waiting and terminated containers are not. Missing status for a scheduled pod or a running container without an image ID makes the inventory incomplete and prevents orphan cleanup.
+
+Every running container requires verified runtime config evidence, including when its image ID identifies a platform-specific manifest. Node architecture alone is not used to select a running manifest. Missing evidence, unknown platform metadata or nested indexes leave the container unprocessed and prevent orphan cleanup.
+
+Runtime config evidence is currently accepted only for kubelet `v1.37.1+k3s1` with `containerd://2.3.4-k3s1`, where a canonical config digest was observed in the running container's `status.image` and checked against node-local runtime metadata. The operator validates it against every manifest in the pinned index using the image's registry credentials; it must uniquely identify a compatible manifest. This also supports ARM on ARM64 and 386 on AMD64 when verified evidence identifies the actual manifest. Nested indexes, unknown platform descriptors, duplicate config matches and ambiguous manifests for the same platform are rejected. An index with multiple variants of one architecture is rejected if any of those variants is unspecified. A unique variant is represented without its variant suffix when the node does not specify one; otherwise distinct verified variants remain separate. Missing evidence or other runtime versions leave affected images unprocessed rather than inheriting another pod's result. Runtime upgrades require revalidation before this evidence can be trusted again. Processed annotations include the observed config digest, so older annotations are rescanned. This behavior has local test coverage but has not been validated end-to-end in the cluster.
+
+An optional **experimental** node-agent evidence path is disabled by default. With all four `node-evidence-agent-*` settings supplied, the operator discovers the one ready pod labelled `app.kubernetes.io/name=sbom-node-agent` on the workload's node and connects on port 9443 using mutual TLS. The agent's server certificate must be valid for that exact Kubernetes node name; the agent requires a CA-verified operator certificate with its configured URI identity. The operator rechecks the pod UID, node, running container ID and image ID before using the response and before writing an annotation. The returned digest must still pass the registry verification described above. Missing agents or evidence leave affected images unprocessed and prevent orphan cleanup.
+
+The agent (`cmd/sbom-node-agent`) reads the local containerd Unix socket in the `k8s.io` namespace and returns only the config digest, not the runtime metadata or any secrets it contains. The socket grants broad node-level control regardless of this application's read-only use. A production DaemonSet must include every intended node, including nodes with scheduling restrictions, and requires independently reviewed isolation, network controls, least-privilege certificate issuance and a unique node-bound server key per node. A shared node certificate/key would allow one node to impersonate another. Agent discovery requires pod-list permission in the agent namespace. Both sides reload credentials and CA files for new TLS connections; if using Kubernetes `podCertificate` projections, configure the same credential bundle path for the certificate and key so each is read atomically. No DaemonSet manifest, node certificate provisioning or deployment is included yet; the agent path has only been tested locally and is not production-ready.
+
+For local packaging experiments, `make node-agent-build` cross-compiles static Linux binaries for AMD64 and ARM64. Build one local image per platform using the corresponding binary-only context, for example:
+
+```sh
+docker build --platform linux/arm64 -f deploy/node-agent/Dockerfile -t sbom-node-agent:local-arm64 .tmp/node-agent/linux_arm64
+```
+
+The scratch image runs as UID/GID 65532 and contains no CA bundle: the API and mTLS trust roots must be mounted explicitly. Socket access for this identity is not established by the image and must be verified without broadening host access blindly. The image is not published, signed or independently reviewed; neither this build nor its tag is suitable for deployment.
+
+By default the agent client verifies a node-name DNS SAN. An alternative **experimental, not deployment-ready** pod identity mode is selected only when all three `node-evidence-agent-service-account`, `node-evidence-agent-daemonset` and `node-evidence-agent-cluster-domain` settings are supplied, in addition to the agent TLS settings. The agent must also be started with `--identity-namespace`, `--identity-service-account`, `--identity-pod` and `--identity-pod-uid`. It uses its in-cluster credentials to request a short-lived token bound to its pod, with an audience derived from its server certificate public key. The operator verifies the pod-name DNS SAN and reviews the token for that connection's public-key audience, then checks the live pod, node, service account and DaemonSet identities. Rotation between certificate loading and token creation fails closed and is retried later.
+
+This mode is unsafe without separately enforced controls, which are **not installed or verified here**. `deploy/node-agent/tokenrequest-policy.yaml` is an optional, unapplied example for the `security/sbom-node-agent` service account: it requires that account's token requests to target that account and the authenticated requesting pod, with a single key-derived audience and a 600-second lifetime. It also denies other callers requesting an evidence audience for that account, while leaving ordinary kubelet-projected API tokens outside its scope. Adapt its explicit identity if necessary. A server-side dry run validates the manifest shape but does not establish that the policy is enforced or that its CEL expressions work for real requests. Test allowed, cross-pod, other-caller, kubelet-projected, missing-claim and wrong-audience requests in isolation before enabling it.
+
+Restrict all `serviceaccounts/token` grants for the dedicated service account and enforce the admission policy; otherwise agents or other authorized callers can obtain tokens for another pod using the same account. `deploy/node-agent/tokenrequest-rbac.yaml` is an unapplied example for the same identity; **do not grant it before the policy and other controls are enforced**. It disables automatic token mounting, so the agent workload must explicitly project an API token, API CA and namespace at the paths used by in-cluster configuration. Restrict who can create or modify agent pods, their service account, DaemonSet, certificate requests and the signer; an owner reference alone does not prove controller creation. The signer and its CA must enforce the pod DNS identity and authorized operator client URI. Kubernetes audit policy must exclude both TokenReview request bodies and TokenRequest response bodies, and any proxies or debugging tools must not log them. TokenReview and TokenRequest are made for each evidence request, so API load and availability also require evaluation. The token exchange uses per-request private client-go logging and fails closed if that cannot be established.
+
+`deploy/node-agent/operator-identity-rbac.yaml` is an unapplied example of the operator permissions needed for this identity mode: pod discovery, reads of the named agent service account and DaemonSet, and TokenReview creation. It assumes the standard deployment's `default/sbom-operator` service account, a `security` agent namespace and `sbom-node-agent` resource names. Adapt the binding subjects and names for the actual deployment; the operator additionally needs node `get`, already present in `deploy/standard/rbac.yaml`. TokenReview is cluster-scoped and can validate other bearer tokens, so limit access to the operator and protect audit logs. Server-side dry runs do not establish effective RBAC or safe deployment.
+
+`deploy/node-agent/daemonset.yaml.tmpl` is an incomplete design template, not an installable manifest. Its placeholders require a reviewed image index digest, pod certificate signer, client trust root and URI, namespace, and actual node socket path. The identity policy and RBAC examples hard-code `security`; an isolated test namespace needs corresponding separately reviewed policy and binding changes. The example tolerations cover the observed control-plane, media and arc-runner taints, but node coverage must be verified against the actual cluster, including worker3. The image's non-root UID/GID must have verified socket access on every node; the read-only socket mount does **not** make the socket API read-only. Replacing a bind-mounted socket may require an agent restart. The TCP readiness probe only checks that the listener is open, not that containerd, the API, or token issuance works. Certificate volume permissions, rotation, resource limits and network restrictions must also be tested before deployment.
+
+If considering `RafPe/pod-certificate-signer` v3.2.1, its default DNS SANs include a Service-form name based on the pod name, without verifying Service membership. `deploy/node-agent/signer-admission.yaml.tmpl` is an **unapplied design** that requires pod-only DNS SANs for every request to a dedicated signer and restricts requests to the configured agent and operator accounts. The corresponding agent template requests that SAN; the operator projection must request the client EKU and service-account URI required by the policy. Configure the signer to reject unverified identities, require namespaced identities and disable fallback to pod annotations; protect these settings, the policy, bindings, signer and service accounts from modification. Restrict which workloads can use those accounts: their names alone do not prove controller ownership. Test actual admission, issuance, denial, trust distribution and rotation before considering this mitigation effective.
+
+`deploy/node-agent/operator-projection.yaml.tmpl` sketches the matching operator Pod volumes; it is not an installable resource. Mount the identity bundle and selected trust bundle into the operator, and configure its node-evidence client flags with those paths. The agent's required client URI must be the operator service-account SPIFFE URI produced by the signer, using the same cluster domain and namespace. Only independently authorized controllers should be able to modify the selected trust bundle and its labels; verify CA rotation and volume permissions in staging.
+
+The signer's v3.2.1 release workflow also allows a privileged workflow dispatcher to select a ref without the guarded release workflow's main-branch check. A signature alone does not establish that an image was built from the intended source. This upstream issue is **not fixed here**: do not deploy the signer unless its exact image and source provenance can be independently verified and the remaining release-chain risk is addressed. No signer image or chart has been approved for deployment.
+
+For the v3.2.1 index digest `sha256:760cb12de93752e44a7eab0f837a33aeede25d7c664530bafe328deefa46fcea`, cosign v3.1.3 verified the signature against the exact `RafPe/pod-certificate-signer/.github/workflows/release-image.yml@refs/heads/main` identity, GitHub Actions OIDC issuer and workflow commit claim `c9cedbe0cfcc183db2214cadc44dac00c60b950d`. Its transparency log timestamp was 2026-12-10 08:17:36 UTC. A GitHub attestation lookup returned HTTP 404 and an OCI bundle lookup found no SLSA bundle, but the signed index itself includes BuildKit SLSA v1 provenance statements for both platforms. The index, attestation manifests and provenance blobs were checked against their SHA-256 digests; the statements name the respective platform manifests and claim the above source revision and release run. The build used a local context, so those claims and the signature do not independently prove its contents matched that revision.
+
+The public [release image job log](https://github.com/RafPe/pod-certificate-signer/actions/runs/48497517606/job/148992774472) records a checkout of tag `v3.2.1` at commit `c9cedbe0cfcc183db2214cadc44dac00c60b950d`, a build using the local checkout as context, and the same index digest being pushed and passed to cosign. This is corroborating log evidence for that particular release, not independently authenticated build provenance or proof that the build inputs were unchanged.
+
+Looking up an issued `PodCertificateRequest` on each connection is not a durable substitute: upstream Kubernetes 1.37.1 cleans requests after 15 minutes, potentially before the certificate expires. Do not disable certificate identity verification or enable unverified signer identities as a workaround. No DaemonSet, issuer configuration, enforced admission controls, independent review of the complete deployment, or end-to-end staging verification is included yet.
+
+An alternative **experimental** SSH evidence path is disabled by default and cannot be configured together with the agent. When all four `node-evidence-ssh-*` settings are supplied, it can request a container config digest from a restricted, root-owned node helper (`cmd/sbom-node-evidence`) if `status.image` does not contain one. It verifies the SSH host key against the supplied known-hosts file, connects only to explicitly mapped nodes, and rechecks the pod UID, node, running container ID and image ID before using the response and before writing an annotation. The returned digest must still pass the registry verification described above. If SSH fails or runtime metadata is missing, only images whose platform can otherwise be verified are processed; any unverified running image prevents orphan cleanup.
+
+The helper is invoked per request, not as a persistent node agent, but it runs with privileged access to containerd and receives runtime metadata that can include secrets. It returns only a validated digest and does not print the metadata. Before any deployment, independently review and install the helper and its dependencies as root-owned, non-writable files; restrict a dedicated SSH identity to this forced command with forwarding, interactive shells and environment injection disabled; restrict sudo to that helper; pin node host keys; limit network access; and protect and rotate the key. Access to an unrestricted `sudo k3s ctr` or the containerd socket is effectively node-root access and must not be granted to the operator. This experimental path has only been tested locally, not deployed or independently security-reviewed.
 
 ### Dependency Track
 
@@ -358,14 +413,18 @@ not present in the cluster anymore are removed from the configured targets (exce
 | `dtrack-kubernetes-cluster-id-mode`| `false`| `"tag"` | Mode for using the kubernetes-cluster-id. Options: `"tag"` (adds cluster ID as a project tag) or `"prefix"` (prefixes the project name with the cluster ID). `"tag-namespace"` (Adds cluster ID and namespace as project tag, like `<kubernetes-cluster-id>/<cluster-namespace>`. Needed for a multi-namespace, multi-cluster setup, where the namespace in different clusters are same) |
 | `dtrack-parent-project-annotation-key` | `false` | `""` | Kubernetes pod annotation key to set parent project automatically, e.g. "my.pod.annotation" |
 | `dtrack-project-name-annotation-key` | `false` | `""` | Kubernetes pod annotation key to set custom dtrack project name automatically, e.g. "my.pod.annotation" |
-| `dtrack-manage-project-active-status` | `true` when enabled without parent config | `false` | Manage project active/isLatest status based on running pods. Orphans are deactivated instead of deleted (takes precedence over `delete-orphan-images`, a startup warning is logged if both are set). Requires a parent project. |
+| `dtrack-manage-project-active-status` | `true` when enabled without parent config | `false` | Manage project active status based on running pods. Orphans are deactivated instead of deleted (takes precedence over `delete-orphan-images`). Requires a parent project. |
 | `kubernetes-cluster-id` | `false` | `"default"` | Kubernetes Cluster ID (to be used in Dependency-Track or Job-Images) |
 | `dtrack-deployment-gap-tolerance` | `false` | `"2m"` | Maximum gap between the end of a closed deployment interval and the start of a new pod for the project to *continue* that interval instead of recording a redeployment (pod restarts, Recreate rollouts, node drains). `0s` disables merging. A different image for the same project version always starts a new interval, regardless of this value. Only relevant with `dtrack-deployment-history`. |
 | `dtrack-deployment-history` | `false` | `false` | Track deployment timestamps as ISO-8601-1:2019 intervals in Dependency-Track project properties and retain a persistent `deployed-stage=<stage>` tag on projects to record which stages were active at any point in time (useful for quick API v2 retrieval). |
 
 Each image in the cluster is created as project with the full-image name (registry and image-path without tag) and the image-tag as project-version.
 When there's no image-tag, but a digest, the digest is used as project-version.
-The `autoCreate` option of DT is used. Dependency-Track only accepts CycloneDX, so `--format` must be `cyclonedx` (or `cyclone`, `cyclonedxxml`, `cyclonedxjson`, or a CycloneDX `--format-version`) with this target. The operator refuses to start otherwise (not checked with `--job-image`, where the job image creates the SBOMs).
+The operator creates a project with ownership and platform tags before uploading a BOM to its UUID; it refuses to overwrite an existing project without matching ownership, image, platform, cluster and parent. It marks the project as uploaded only after the Dependency-Track event reports `COMPLETED`; pending, failed and unknown statuses leave the pod eligible for retry. This requires an event-token API that returns workflow status, as verified with Dependency-Track 5.2.3; servers returning only a processing boolean cannot confirm an upload. A failed event may reflect a subsequent analysis workflow rather than the import itself; retries use exponential backoff capped at six hours and can therefore re-upload an already imported BOM. Pending tokens and backoff are held in memory and are lost on restart; tokens are discarded after 24 hours. Existing legacy projects without platform tags are not adopted or automatically deleted. Dependency-Track only accepts CycloneDX, so `--format` must be `cyclonedx` (or `cyclone`, `cyclonedxxml`, `cyclonedxjson`, or a CycloneDX `--format-version`).
+
+Each project version includes the original version, a SHA-256 hash of the image ID and the platform. This keeps simultaneous digests and architectures separate, including when a project-name template or annotation is configured. A non-empty cluster ID and a `tag`, `tag-namespace` or `prefix` mode are required. The API key must be permitted to create, read and update projects and upload BOMs.
+
+The project name and version do not include the cluster or parent. If another cluster or parent already owns the same name and version, the ownership check rejects the upload rather than sharing or changing that project. Use distinct project names for those scopes.
 
 > **Upgrade note:** earlier versions started with any `--format` and then failed every upload of a non-CycloneDX SBOM to Dependency-Track, retrying forever. They now refuse to start instead. `--format` applies to all targets, so when `git`, `oci` or `configmap` run next to `dtrack`, they get CycloneDX as well.
 
@@ -538,18 +597,14 @@ The value for the parent project annotation at the specific Pod is written in th
 
 #### Project active/inactive lifecycle management
 
-When `--dtrack-manage-project-active-status` is enabled, the operator manages project active/isLatest state in Dependency Track:
+When `--dtrack-manage-project-active-status` is enabled, the operator manages project active state in Dependency Track:
 
-- **Running version**: set `Active=true, IsLatest=true`
-- **Sibling versions** under the same parent (matched by project name): set `Active=false, IsLatest=false` if running in no cluster anymore
+- **Running version**: set `Active=true`; the operator does not change `IsLatest` because other platform or digest versions can run concurrently.
+- **Sibling versions** are not automatically deactivated when another version is scanned.
 - **Orphaned projects** (no longer running in any cluster): deactivated instead of deleted, preserving version history. The global `--delete-orphan-images` flag is bypassed for dtrack when this is active; if both flags are set, the operator logs a warning at startup.
 - **Rollback**: when a pod rolls back to a previously deployed image with a matching digest, the inactive project is reactivated without re-uploading the BOM.
 
 A parent project is required — either `--dtrack-parent-project-annotation-key` or `--dtrack-default-parent-project`. In multi-cluster tag mode, the current cluster's tag is removed first and the project is only deactivated if no other clusters are still using it.
-
-> **Note:** Requires Dependency Track v4.12.0+ for the `isLatest` field.
-
-> **Note:** In Dependency-Track `isLatest` is unique per project **name** across all parents. Setting it on a project takes the flag away from the current latest version of the same name, which requires access to that project. If it belongs to another team (e.g. the same image name under a different parent, managed by another operator), Dependency-Track rejects the whole update with `403`. In that case the operator logs a warning and retries the update without `isLatest`, so tags, `raw-image-id` and `active` are still persisted. The flag stays with the other project.
 
 > **Note:** Project deactivation and tag cleanup use the `PATCH /api/v1/project/{uuid}` endpoint, which requires **Dependency-Track 4.8 or newer**. `--dtrack-deployment-history` is opt-in (`false` by default).
 
@@ -597,7 +652,7 @@ KPI calculations like Mean Time to Remediation (MTTR) or SLA compliance can be d
 1. **Active Deployments (`start/..`) & Persistent Stage Tag:**
    When an SBOM is processed for an active image in a Kubernetes cluster (or namespace), the operator attaches a persistent `deployed-stage=<stage>` tag and ensures a deployment property exists. If a deployment is newly seen (or re-deployed after a previous interval was closed), an open-ended ISO-8601 time interval (e.g., `2026-10-30T18:00:00Z/..`) is created or appended.
 2. **Orphan Cleanup & Deactivation (`start/end`):**
-   When pods or namespaces scale down and an image is no longer running in a specific cluster or namespace, the operator removes the active `kubernetes-cluster=<stage>` / `namespace=<ns>` tags, retains the `deployed-stage=<stage>` history tag, and automatically closes the active deployment interval for that stage (e.g., `2026-10-30T18:00:00Z/2026-10-30T18:02:45Z`). The end of the interval is the time the pod actually stopped (latest `finishedAt` of its containers, or the pod's `deletionTimestamp`); when a new version replaces an old one, the old version ends when the new pod was created. If that time is unknown (e.g. an orphan found only during reconciliation after the pod is gone), the time the removal was detected is used.
+   When pods or namespaces scale down and an image is no longer running in a specific cluster or namespace, the operator removes the active `kubernetes-cluster=<stage>` / `namespace=<ns>` tags, retains the `deployed-stage=<stage>` history tag, and automatically closes the active deployment interval for that stage (e.g., `2026-10-30T18:00:00Z/2026-10-30T18:02:45Z`). In informer mode, it uses `finishedAt` or the pod's `deletionTimestamp` when a previously verified inventory and the event identify every last observed container for that image and platform. These are best-effort timestamps: the in-memory inventory is lost on restart and cleared on an incomplete inventory, and `deletionTimestamp` may be a grace-period deadline. If the time or identity is unknown (including orphans found only during reconciliation), the detection time is used. When a new version replaces an old one, the old version ends when the new pod was created.
 3. **Reconciliation, retries and second namespaces never change an open interval:**
    If the last interval is open, it is left untouched. Its start is only moved back to an older ReplicaSet creation time when it is the very first interval (e.g. the same image seen in a second namespace); once earlier intervals exist, the start is never rewritten.
 4. **Rollbacks:**
@@ -718,6 +773,8 @@ The content is stored as brotli-compressed binary-data with the configmap-key `s
 
 
 ## Job-Images
+
+Job-image mode is disabled in this fork: external jobs cannot yet receive and verify the pod's platform. Configuring `--job-image` fails at startup rather than producing a potentially incorrect SBOM. The following describes the upstream feature and is not currently supported.
 
 #### Job-Image Parameter
 

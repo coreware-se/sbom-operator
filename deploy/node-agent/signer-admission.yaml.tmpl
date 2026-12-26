@@ -1,0 +1,51 @@
+# DESIGN TEMPLATE ONLY: choose and review every placeholder before deployment.
+# This applies to every request for the dedicated signer, not just agent pods.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: "@@SIGNER_POLICY_NAME@@"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["certificates.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["podcertificaterequests"]
+  matchConditions:
+    - name: dedicated-signer
+      expression: "object.spec.signerName == '@@POD_CERT_SIGNER@@'"
+  validations:
+    - expression: >-
+        has(object.spec.unverifiedUserAnnotations) &&
+        (
+          (
+            object.metadata.namespace == '@@AGENT_NAMESPACE@@' &&
+            object.spec.serviceAccountName == 'sbom-node-agent' &&
+            size(object.spec.unverifiedUserAnnotations) == 2 &&
+            '@@POD_CERT_SIGNER@@-san' in object.spec.unverifiedUserAnnotations &&
+            object.spec.unverifiedUserAnnotations['@@POD_CERT_SIGNER@@-san'] == '${pod.name}.${pod.namespace}.pod.${cluster.fqdn}' &&
+            '@@POD_CERT_SIGNER@@-eku' in object.spec.unverifiedUserAnnotations &&
+            object.spec.unverifiedUserAnnotations['@@POD_CERT_SIGNER@@-eku'] == 'server'
+          ) ||
+          (
+            object.metadata.namespace == '@@OPERATOR_NAMESPACE@@' &&
+            object.spec.serviceAccountName == '@@OPERATOR_SERVICE_ACCOUNT@@' &&
+            size(object.spec.unverifiedUserAnnotations) == 3 &&
+            '@@POD_CERT_SIGNER@@-san' in object.spec.unverifiedUserAnnotations &&
+            object.spec.unverifiedUserAnnotations['@@POD_CERT_SIGNER@@-san'] == '${pod.name}.${pod.namespace}.pod.${cluster.fqdn}' &&
+            '@@POD_CERT_SIGNER@@-eku' in object.spec.unverifiedUserAnnotations &&
+            object.spec.unverifiedUserAnnotations['@@POD_CERT_SIGNER@@-eku'] == 'client' &&
+            '@@POD_CERT_SIGNER@@-uris' in object.spec.unverifiedUserAnnotations &&
+            object.spec.unverifiedUserAnnotations['@@POD_CERT_SIGNER@@-uris'] == 'spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}'
+          )
+        )
+      message: "dedicated signer requests require the approved account, pod-only DNS identity and expected usage"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: "@@SIGNER_POLICY_NAME@@"
+spec:
+  policyName: "@@SIGNER_POLICY_NAME@@"
+  validationActions: ["Deny"]

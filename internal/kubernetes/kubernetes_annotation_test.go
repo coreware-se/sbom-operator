@@ -103,4 +103,30 @@ func TestUpdatePodAnnotationNormalizesImageID(t *testing.T) {
 		assert.Equal(t, "repo@sha256:abc", updated.Annotations["ckotzbauer.sbom-operator.io/c1"])
 		assert.Equal(t, "repo@sha256:def", updated.Annotations["ckotzbauer.sbom-operator.io/c2"])
 	})
+
+	t.Run("a changed image is not marked as scanned", func(t *testing.T) {
+		updated = corev1.Pod{}
+		info := libk8s.PodInfo{
+			PodName: "app-pod-1", PodNamespace: "prod",
+			Annotations: map[string]string{PodPlatformAnnotationKey: "linux/amd64"},
+			Containers: []*libk8s.ContainerInfo{{
+				Name: "c1", Image: &oci.RegistryImage{ImageID: "repo@sha256:old"},
+			}},
+		}
+		require.NoError(t, k.updatePodAnnotation(info, []string{"c1"}))
+		assert.NotContains(t, updated.Annotations, "ckotzbauer.sbom-operator.io/c1")
+	})
+
+	t.Run("a stopped container is not marked as scanned", func(t *testing.T) {
+		updated = corev1.Pod{}
+		info := libk8s.PodInfo{
+			PodName: "app-pod-1", PodNamespace: "prod",
+			Annotations: map[string]string{PodPlatformAnnotationKey: "linux/amd64"},
+			Containers: []*libk8s.ContainerInfo{{
+				Name: "c1", Image: &oci.RegistryImage{ImageID: "repo@sha256:abc"},
+			}},
+		}
+		require.NoError(t, k.updatePodAnnotation(info, []string{"c1"}))
+		assert.NotContains(t, updated.Annotations, "ckotzbauer.sbom-operator.io/c1")
+	})
 }

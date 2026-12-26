@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
 	libk8s "github.com/ckotzbauer/libk8soci/pkg/kubernetes"
 	liboci "github.com/ckotzbauer/libk8soci/pkg/oci"
 	"github.com/ckotzbauer/libstandard"
@@ -34,7 +35,9 @@ import (
 
 // sbomScanner is the part of *syft.Syft the processor uses.
 type sbomScanner interface {
-	ExecuteSyft(img *liboci.RegistryImage, catalogers []string) (string, error)
+	ExecuteSyftForPlatform(img *liboci.RegistryImage, platform *stereoscopeimage.Platform, catalogers []string) (string, error)
+	ExecuteSyftForPlatformWithConfig(img *liboci.RegistryImage, platform *stereoscopeimage.Platform, configDigest string, catalogers []string) (string, error)
+	ResolveRunningPlatform(img *liboci.RegistryImage, platform *stereoscopeimage.Platform, configDigest string) (*stereoscopeimage.Platform, error)
 	MediaType() types.MediaType
 	ConvertSbom(rawSbom string, targetMediaType types.MediaType) (string, error)
 }
@@ -44,6 +47,7 @@ type Processor struct {
 	sy                sbomScanner
 	Targets           []target.Target
 	imageMap          map[string]*cachedImage
+	lastInventory     []runningContainer
 	allowedNamespaces map[string]bool
 	namespaceMutex    sync.RWMutex
 	// scanMu serialises scanPod across the informer handlers, the initial
@@ -73,6 +77,14 @@ func New(k8s *kubernetes.KubeClient, sy *syft.Syft) *Processor {
 	}
 
 	return &Processor{K8s: k8s, sy: sy, Targets: targets, imageMap: make(map[string]*cachedImage), allowedNamespaces: make(map[string]bool)}
+}
+
+func deletedPod(obj interface{}) (*corev1.Pod, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	pod, ok := obj.(*corev1.Pod)
+	return pod, ok && pod != nil
 }
 
 // runCtx returns the processor's lifetime context, or context.Background()
@@ -171,9 +183,22 @@ func (p *Processor) ListenForPods() {
 
 	var informer podInformer
 	informer, err := p.K8s.StartPodInformers(staticNamespaces, internal.OperatorConfig.PodLabelSelector, cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			pod, ok := obj.(*corev1.Pod)
+			if !ok || !p.isNamespaceAllowed(pod.Namespace) || HasJobImage() {
+				return
+			}
+			p.scanMu.Lock()
+			defer p.scanMu.Unlock()
+			p.scanPod(p.K8s.ExtractPodInfos(*pod))
+		},
 		UpdateFunc: func(old, new interface{}) {
-			oldPod := old.(*corev1.Pod)
-			newPod := new.(*corev1.Pod)
+			oldPod, oldOK := old.(*corev1.Pod)
+			newPod, newOK := new.(*corev1.Pod)
+			if !oldOK || !newOK {
+				logrus.Warn("Skipping pod update with unexpected informer objects")
+				return
+			}
 
 			// Filter by namespace if selector is configured
 			if !p.isNamespaceAllowed(newPod.Namespace) {
@@ -181,19 +206,29 @@ func (p *Processor) ListenForPods() {
 				return
 			}
 
-			oldInfo := p.K8s.Client.ExtractPodInfos(*oldPod)
-			newInfo := p.K8s.Client.ExtractPodInfos(*newPod)
+			oldInfo := p.K8s.ExtractPodInfos(*oldPod)
+			newInfo := p.K8s.ExtractPodInfos(*newPod)
 			logrus.Tracef("Pod %s/%s was updated.", newInfo.PodNamespace, newInfo.PodName)
 
 			var removedContainers []*libk8s.ContainerInfo
 			newInfo.Containers, removedContainers = getChangedContainers(oldInfo, newInfo)
 			p.scanMu.Lock()
 			p.scanPod(newInfo)
-			p.cleanupImagesIfNeeded(removedContainers, oldInfo.PodNamespace, informer.GetStore().List(), containerStopTimesByImage(newPod, removedContainers, false))
+			if !informer.HasSynced() {
+				p.scanMu.Unlock()
+				return
+			}
+			if len(removedContainers) > 0 || len(newInfo.Containers) > 0 {
+				p.reconcilePodsWithEvent(p.collectValidPods(informer), newPod, false)
+			}
 			p.scanMu.Unlock()
 		},
 		DeleteFunc: func(obj interface{}) {
-			pod := obj.(*corev1.Pod)
+			pod, ok := deletedPod(obj)
+			if !ok {
+				logrus.Warn("Skipping pod deletion with an unexpected informer object")
+				return
+			}
 
 			// Filter by namespace if selector is configured
 			if !p.isNamespaceAllowed(pod.Namespace) {
@@ -201,10 +236,14 @@ func (p *Processor) ListenForPods() {
 				return
 			}
 
-			info := p.K8s.Client.ExtractPodInfos(*pod)
+			info := p.K8s.ExtractPodInfos(*pod)
 			logrus.Tracef("Pod %s/%s was removed.", info.PodNamespace, info.PodName)
 			p.scanMu.Lock()
-			p.cleanupImagesIfNeeded(info.Containers, info.PodNamespace, informer.GetStore().List(), containerStopTimesByImage(pod, info.Containers, true))
+			if !informer.HasSynced() {
+				p.scanMu.Unlock()
+				return
+			}
+			p.reconcilePodsWithEvent(p.collectValidPods(informer), pod, true)
 			p.scanMu.Unlock()
 		},
 	})
@@ -238,18 +277,13 @@ func (p *Processor) ListenForPods() {
 
 	p.runInformerAsync(informer, reconcileInterval)
 
-	// shortcut: with ignore-annotations=true annotation presence can't distinguish
-	// failed from processed containers, so the retry loop would rescan the whole
-	// cluster every tick. Retry stays event-driven there. Upgrade: track failures
-	// explicitly (e.g. a failed-images set) instead of inferring them from annotations.
-	if retryInterval > 0 && !HasJobImage() && !internal.OperatorConfig.IgnoreAnnotations {
+	if retryInterval > 0 && !HasJobImage() {
 		go p.retryFailedScans(informer, retryInterval)
 	}
 }
 
 // retryFailedScans rescans all pods that still have unannotated containers,
-// i.e. containers whose previous scan or upload failed. Annotated containers
-// and images cached in imageMap are skipped inside scanPod.
+// or whose image is not processed in memory when annotations are ignored.
 func (p *Processor) retryFailedScans(informer podInformer, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -260,19 +294,32 @@ func (p *Processor) retryFailedScans(informer podInformer, interval time.Duratio
 			if !ok || !p.isNamespaceAllowed(pod.Namespace) {
 				continue
 			}
-
-			info := p.K8s.Client.ExtractPodInfos(*pod)
-			for _, c := range info.Containers {
-				if !p.K8s.HasAnnotation(info.Annotations, c) {
-					// Lock per pod so informer handlers are not stalled by the
-					// scans/uploads of the whole retry pass.
-					p.scanMu.Lock()
-					p.scanPod(info)
-					p.scanMu.Unlock()
-					break
-				}
-			}
+			p.retryFailedPod(p.K8s.ExtractPodInfos(*pod))
 		}
+	}
+}
+
+func (p *Processor) retryFailedPod(info libk8s.PodInfo) {
+	if len(info.Containers) == 0 {
+		return
+	}
+	_, err := p.K8s.EnsurePodPlatform(p.runCtx(), &info)
+	if err != nil {
+		logrus.WithError(err).Warnf("Cannot determine platform for pod %s/%s; leaving it unprocessed for retry", info.PodNamespace, info.PodName)
+		return
+	}
+	p.scanMu.Lock()
+	defer p.scanMu.Unlock()
+	for _, c := range info.Containers {
+		if internal.OperatorConfig.IgnoreAnnotations {
+			// A shared image cache does not prove which manifest this container runs.
+			p.scanPod(info)
+			return
+		} else if p.K8s.HasAnnotation(info.Annotations, c) {
+			continue
+		}
+		p.scanPod(info)
+		return
 	}
 }
 
@@ -314,9 +361,9 @@ func (p *Processor) namespaceLabelMatches(nsLabels map[string]string, selector s
 	return labelSelector.Matches(labels.Set(nsLabels))
 }
 
-func (p *Processor) ProcessAllPods(pods []libk8s.PodInfo, allImages map[string][]*liboci.RegistryImage) {
+func (p *Processor) ProcessAllPods(pods []libk8s.PodInfo, inventoryComplete bool) {
 	if !HasJobImage() {
-		p.executeSyftScans(pods, allImages)
+		p.executeSyftScansWithInventory(pods, inventoryComplete)
 	} else {
 		p.executeJobImage(pods)
 	}
@@ -325,17 +372,22 @@ func (p *Processor) ProcessAllPods(pods []libk8s.PodInfo, allImages map[string][
 // imageScanned records the attestations for the given imageId and marks
 // the namespace as processed.
 func (p *Processor) imageScanned(namespace string, imageId string, attestations []*oci.AttestationSbom) {
+	p.imageScannedForPlatform(namespace, imageId, "", attestations)
+}
+
+func (p *Processor) imageScannedForPlatform(namespace string, imageId, platform string, attestations []*oci.AttestationSbom) {
 	if p.imageMap == nil {
 		p.imageMap = make(map[string]*cachedImage)
 	}
 
-	entry, exists := p.imageMap[imageId]
+	key := platformImageKey(imageId, platform)
+	entry, exists := p.imageMap[key]
 	if !exists {
 		entry = &cachedImage{
 			attestations: attestations,
 			namespaces:   make(map[string]struct{}),
 		}
-		p.imageMap[imageId] = entry
+		p.imageMap[key] = entry
 	}
 	entry.namespaces[namespace] = struct{}{}
 }
@@ -343,18 +395,27 @@ func (p *Processor) imageScanned(namespace string, imageId string, attestations 
 // cacheScanResult caches the attestations of imageId without marking any
 // namespace as processed. An existing entry is kept.
 func (p *Processor) cacheScanResult(imageId string, attestations []*oci.AttestationSbom) {
+	p.cacheScanResultForPlatform(imageId, "", attestations)
+}
+
+func (p *Processor) cacheScanResultForPlatform(imageId, platform string, attestations []*oci.AttestationSbom) {
 	if p.imageMap == nil {
 		p.imageMap = make(map[string]*cachedImage)
 	}
-	if _, exists := p.imageMap[imageId]; !exists {
-		p.imageMap[imageId] = &cachedImage{attestations: attestations, namespaces: make(map[string]struct{})}
+	key := platformImageKey(imageId, platform)
+	if _, exists := p.imageMap[key]; !exists {
+		p.imageMap[key] = &cachedImage{attestations: attestations, namespaces: make(map[string]struct{})}
 	}
 }
 
 // cachedFallback returns the cached Syft SBOM for targets that rejected the
 // fetched whole-image SBOM of imageId, or nil.
 func (p *Processor) cachedFallback(imageId string) *oci.AttestationSbom {
-	if entry, exists := p.imageMap[imageId]; exists {
+	return p.cachedFallbackForPlatform(imageId, "")
+}
+
+func (p *Processor) cachedFallbackForPlatform(imageId, platform string) *oci.AttestationSbom {
+	if entry, exists := p.imageMap[platformImageKey(imageId, platform)]; exists {
 		return entry.fallback
 	}
 	return nil
@@ -365,7 +426,11 @@ func (p *Processor) cachedFallback(imageId string) *oci.AttestationSbom {
 // - attestations != nil: Image was scanned in another namespace (skip Syft, but run ProcessSbom).
 // - both false/nil: Image has never been scanned (run Syft + ProcessSbom).
 func (p *Processor) getCachedAttestations(namespace string, imageId string) (alreadyInNamespace bool, attestations []*oci.AttestationSbom) {
-	entry, exists := p.imageMap[imageId]
+	return p.getCachedAttestationsForPlatform(namespace, imageId, "")
+}
+
+func (p *Processor) getCachedAttestationsForPlatform(namespace, imageId, platform string) (alreadyInNamespace bool, attestations []*oci.AttestationSbom) {
+	entry, exists := p.imageMap[platformImageKey(imageId, platform)]
 	if !exists {
 		return false, nil
 	}
@@ -390,6 +455,20 @@ func (p *Processor) scanPodInternal(pod libk8s.PodInfo, forceRescan bool) {
 // When markProcessed is false (e.g. partial LoadImages failure during reconcile), the pod is
 // not annotated and namespaces are not marked processed so failed targets are retried later.
 func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only map[target.Target]struct{}, markProcessed bool) {
+	if len(pod.Containers) == 0 {
+		return
+	}
+	nodePlatformString, err := p.K8s.EnsurePodPlatform(p.runCtx(), &pod)
+	if err != nil {
+		logrus.WithError(err).Warnf("Cannot determine platform for pod %s/%s; skipping scan", pod.PodNamespace, pod.PodName)
+		return
+	}
+	nodePlatform, err := stereoscopeimage.NewPlatform(nodePlatformString)
+	if err != nil {
+		logrus.WithError(err).Errorf("Invalid platform %q for pod %s/%s; skipping scan", nodePlatformString, pod.PodNamespace, pod.PodName)
+		return
+	}
+	p.K8s.ResolveRuntimeEvidence(p.runCtx(), &pod)
 	p.K8s.InjectPullSecrets(pod)
 	// Only the dtrack target consumes deployment timestamps. They are resolved lazily on the
 	// first actual upload, so pods whose containers are all annotated or cached cost no
@@ -406,28 +485,45 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 		timesResolved = true
 		releaseTime, podTime = p.K8s.ResolvePodTimestamps(p.runCtx(), pod)
 	}
-	// Group containers by ImageID to avoid duplicate scans within the same pod
-	containersByImageID := make(map[string][]*libk8s.ContainerInfo)
-	imageByID := make(map[string]*liboci.RegistryImage)
+	// A pod can contain images running on different platform variants.
+	containersByImage := make(map[string][]*libk8s.ContainerInfo)
+	imageByKey := make(map[string]*liboci.RegistryImage)
+	platformByKey := make(map[string]*stereoscopeimage.Platform)
+	configByKey := make(map[string]string)
 	// successful tracks the containers whose scan and upload succeeded; only
 	// those get annotated so failed ones are retried later.
 	successful := make(map[string]bool)
 
 	for _, container := range pod.Containers {
-		if !forceRescan && p.K8s.HasAnnotation(pod.Annotations, container) {
-			logrus.Debugf("Skip image %s", container.Image.ImageID)
-			continue
-		}
 		successful[container.Name] = false
 		imgID := container.Image.ImageID
-		containersByImageID[imgID] = append(containersByImageID[imgID], container)
-		imageByID[imgID] = container.Image
+		config := kubernetes.ConfigDigestFromPodInfo(pod, container.Name)
+		platform, err := p.sy.ResolveRunningPlatform(container.Image, nodePlatform, config)
+		if err != nil {
+			logrus.WithError(err).Warnf("Cannot verify image %s for container %s/%s/%s; leaving it unprocessed", imgID, pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		platformString := platform.String()
+		kubernetes.SetContainerPlatform(&pod, container.Name, platformString)
+		if !forceRescan && p.K8s.HasAnnotation(pod.Annotations, container) {
+			continue
+		}
+		key := platformImageKey(imgID, platformString)
+		containersByImage[key] = append(containersByImage[key], container)
+		imageByKey[key] = container.Image
+		platformByKey[key] = platform
+		if config != "" {
+			configByKey[key] = config
+		}
 	}
 
-	for imgID, containerList := range containersByImageID {
-		image := imageByID[imgID]
+	for cacheKey, containerList := range containersByImage {
+		image := imageByKey[cacheKey]
+		imgID := image.ImageID
+		platform := platformByKey[cacheKey]
+		platformString := platform.String()
 
-		alreadyInNs, cachedAttestations := p.getCachedAttestations(pod.PodNamespace, imgID)
+		alreadyInNs, cachedAttestations := p.getCachedAttestationsForPlatform(pod.PodNamespace, imgID, platformString)
 		if !forceRescan && alreadyInNs {
 			// Image was already processed for this namespace -> nothing to do, but
 			// the container counts as processed and may be annotated.
@@ -439,14 +535,14 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 
 		attestations := cachedAttestations
 		if forceRescan && len(attestations) == 0 {
-			if entry, exists := p.imageMap[imgID]; exists {
+			if entry, exists := p.imageMap[cacheKey]; exists {
 				attestations = entry.attestations
 			}
 		}
 		if len(attestations) == 0 {
 			// Image has not been scanned in any namespace yet -> fetch OCI or run Syft
 			foundDefaultScopeSbom := false
-			if internal.OperatorConfig.FetchOciAttestations {
+			if internal.OperatorConfig.FetchOciAttestations && platformString == "" {
 				logrus.Tracef("Starting to fetch SBOM attestations")
 				fetchedAttestations, err := oci.FetchSbomAttestations(
 					context.Background(),
@@ -467,9 +563,9 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 			}
 
 			if !foundDefaultScopeSbom {
-				sbom, err := p.sy.ExecuteSyft(image, resolveSyftCatalogers(attestations))
+				sbom, err := p.sy.ExecuteSyftForPlatformWithConfig(image, platform, configByKey[cacheKey], resolveSyftCatalogers(attestations))
 				if err != nil {
-					logrus.WithError(err).Debugf("Scan of image %s failed and will be retried", imgID)
+					logrus.WithError(err).Debugf("Scan of image %s for platform %s failed and will be retried", imgID, platformString)
 					continue
 				}
 				attestations = append(attestations, &oci.AttestationSbom{
@@ -481,11 +577,11 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 		}
 
 		// Cache the scan before uploading, so a retry after a failed upload doesn't scan again
-		p.cacheScanResult(imgID, attestations)
+		p.cacheScanResultForPlatform(imgID, platformString, attestations)
 
 		// Send attestations to all targets for the current pod's namespace
 		imageErr := false
-		fallback := p.cachedFallback(imgID)
+		fallback := p.cachedFallbackForPlatform(imgID, platformString)
 		// A target that can't use any whole-image SBOM gets a Syft SBOM instead.
 		rejected := make(map[target.Target]error)
 		accepted := make(map[target.Target]bool)
@@ -503,7 +599,7 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 					err = fmt.Errorf("%w: conversion of media type %s failed: %v", target.ErrUnsupportedSbom, att.MediaType, convErr)
 				} else {
 					resolveTimesFor(t)
-					ctx := target.NewContext(image, &pod, targetAtt, releaseTime, podTime, containerList)
+					ctx := target.NewPlatformContext(image, platformString, &pod, targetAtt, releaseTime, podTime, containerList)
 					err = t.ProcessSbom(p.runCtx(), ctx)
 				}
 				switch {
@@ -533,7 +629,7 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 			logrus.WithError(rejected[t]).Infof("Falling back to a Syft SBOM of image %s for target %T", imgID, t)
 			if fallback == nil {
 				// Match scope rules as a regular scan would, i.e. without the rejected whole-image SBOMs.
-				sbom, err := p.sy.ExecuteSyft(image, resolveSyftCatalogers(scopedAttestations(attestations)))
+				sbom, err := p.sy.ExecuteSyftForPlatformWithConfig(image, platform, configByKey[cacheKey], resolveSyftCatalogers(scopedAttestations(attestations)))
 				if err != nil {
 					imageErr = true
 					skipped := make([]string, 0, len(needFallback)-i)
@@ -548,10 +644,10 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 					MediaType: p.sy.MediaType(),
 					Sbom:      sbom,
 				}
-				p.imageMap[imgID].fallback = fallback
+				p.imageMap[cacheKey].fallback = fallback
 			}
 			resolveTimesFor(t)
-			ctx := target.NewContext(image, &pod, fallback, releaseTime, podTime, containerList)
+			ctx := target.NewPlatformContext(image, platformString, &pod, fallback, releaseTime, podTime, containerList)
 			if err := t.ProcessSbom(p.runCtx(), ctx); err != nil {
 				imageErr = true
 				logrus.WithError(err).Warnf("Upload of image %s failed and will be retried", imgID)
@@ -560,7 +656,7 @@ func (p *Processor) scanPodTargets(pod libk8s.PodInfo, forceRescan bool, only ma
 
 		// Mark this namespace as processed
 		if !imageErr && markProcessed {
-			p.imageScanned(pod.PodNamespace, imgID, attestations)
+			p.imageScannedForPlatform(pod.PodNamespace, imgID, platformString, attestations)
 			for _, c := range containerList {
 				successful[c.Name] = true
 			}
@@ -824,29 +920,75 @@ func HasJobImage() bool {
 // If no namespace uses the image anymore (or if namespace is empty),
 // the entire entry including the cached SBOM is freed from memory.
 func (p *Processor) imageRemoved(imageId string, namespace string) {
+	p.imageRemovedForPlatform(imageId, "", namespace)
+}
+
+func (p *Processor) imageRemovedForPlatform(imageId, platform, namespace string) {
 	if p.imageMap == nil {
 		return
 	}
 
-	entry, exists := p.imageMap[imageId]
+	key := platformImageKey(imageId, platform)
+	entry, exists := p.imageMap[key]
 	if !exists {
 		return
 	}
 
 	if namespace == "" {
-		delete(p.imageMap, imageId)
+		delete(p.imageMap, key)
 		return
 	}
 
 	delete(entry.namespaces, namespace)
 	if len(entry.namespaces) == 0 {
 		// Last namespace removed this image -> free SBOM payload from RAM
-		delete(p.imageMap, imageId)
+		delete(p.imageMap, key)
 	}
 }
 
 func (p *Processor) executeSyftScans(pods []libk8s.PodInfo, allImages map[string][]*liboci.RegistryImage) {
-	p.executeSyftScansInternal(pods, allImages, nil, nil, true)
+	targetImages := make(map[string][]*target.TargetImage, len(allImages))
+	for namespace, images := range allImages {
+		for _, img := range images {
+			targetImages[namespace] = append(targetImages[namespace], &target.TargetImage{RegistryImage: img})
+		}
+	}
+	p.executeSyftScansInternal(pods, targetImages, nil, nil, true, true, nil)
+}
+
+func (p *Processor) executeSyftScansWithInventory(pods []libk8s.PodInfo, inventoryComplete bool) {
+	if inventoryComplete {
+		inventoryComplete = p.verifyInventoryPlatforms(pods)
+	}
+	p.executeSyftScansInternal(pods, collectAllImages(pods), nil, nil, true, inventoryComplete, nil)
+}
+
+// verifyInventoryPlatforms prevents cleanup when node architecture does not prove
+// which manifest a running container actually uses.
+func (p *Processor) verifyInventoryPlatforms(pods []libk8s.PodInfo) bool {
+	for i := range pods {
+		pod := &pods[i]
+		if len(pod.Containers) == 0 {
+			continue
+		}
+		platform, err := stereoscopeimage.NewPlatform(kubernetes.PlatformFromPodInfo(*pod))
+		if err != nil {
+			logrus.WithError(err).Warnf("Cannot verify inventory platform for pod %s/%s", pod.PodNamespace, pod.PodName)
+			return false
+		}
+		p.K8s.ResolveRuntimeEvidence(p.runCtx(), pod)
+		p.K8s.InjectPullSecrets(*pod)
+		for _, container := range pod.Containers {
+			config := kubernetes.ConfigDigestFromPodInfo(*pod, container.Name)
+			resolved, err := p.sy.ResolveRunningPlatform(container.Image, platform, config)
+			if err != nil {
+				logrus.WithError(err).Warnf("Cannot verify inventory for container %s/%s/%s; skipping orphan cleanup", pod.PodNamespace, pod.PodName, container.Name)
+				return false
+			}
+			kubernetes.SetContainerPlatform(pod, container.Name, resolved.String())
+		}
+	}
+	return true
 }
 
 // podKey identifies a pod in the drift map handed to executeSyftScansInternal.
@@ -854,9 +996,16 @@ func podKey(pod libk8s.PodInfo) string {
 	return pod.PodNamespace + "/" + pod.PodName
 }
 
+func platformImageKey(imageID, platform string) string {
+	if platform == "" {
+		return imageID
+	}
+	return imageID + "\x00" + platform
+}
+
 // executeSyftScansInternal scans the given pods and reconciles orphans. With a non-nil drift
 // map the pods are force-rescanned, but only towards the targets listed for them.
-func (p *Processor) executeSyftScansInternal(pods []libk8s.PodInfo, allImages map[string][]*liboci.RegistryImage, drift map[string]map[target.Target]struct{}, preloaded map[target.Target][]*target.TargetImage, markProcessed bool) {
+func (p *Processor) executeSyftScansInternal(pods []libk8s.PodInfo, allImages map[string][]*target.TargetImage, drift map[string]map[target.Target]struct{}, preloaded map[target.Target][]*target.TargetImage, markProcessed bool, inventoryComplete bool, stopTimes map[removalKey]time.Time) {
 	for _, pod := range pods {
 		if drift == nil {
 			p.scanPodInternal(pod, false)
@@ -867,28 +1016,45 @@ func (p *Processor) executeSyftScansInternal(pods []libk8s.PodInfo, allImages ma
 
 	// Build O(1) lookup sets of currently active images in the cluster
 	globalActiveIDs := make(map[string]struct{})
+	globalActiveRawIDs := make(map[string]struct{})
 	nsActiveIDs := make(map[string]map[string]struct{}, len(allImages))
+	nsActiveRawIDs := make(map[string]map[string]struct{}, len(allImages))
 
 	for ns, imgs := range allImages {
 		nsSet := make(map[string]struct{}, len(imgs))
+		nsRawSet := make(map[string]struct{}, len(imgs))
 		for _, img := range imgs {
-			globalActiveIDs[img.ImageID] = struct{}{}
-			nsSet[img.ImageID] = struct{}{}
+			key := platformImageKey(img.ImageID, img.Platform)
+			globalActiveIDs[key] = struct{}{}
+			globalActiveRawIDs[img.ImageID] = struct{}{}
+			nsSet[key] = struct{}{}
+			nsRawSet[img.ImageID] = struct{}{}
 		}
 		nsActiveIDs[ns] = nsSet
+		nsActiveRawIDs[ns] = nsRawSet
+	}
+
+	if !inventoryComplete {
+		logrus.Warn("Pod inventory or platform resolution is incomplete; skipping cache and target orphan cleanup")
+		return
 	}
 
 	// Sync Processor cache with cluster reality (independent of target configurations)
-	for imgID, cached := range p.imageMap {
-		if _, running := globalActiveIDs[imgID]; !running && len(cached.namespaces) == 0 {
-			p.imageRemoved(imgID, "") // Scanned, never uploaded, and no longer running
+	for imageKey, cached := range p.imageMap {
+		if _, running := globalActiveIDs[imageKey]; !running && len(cached.namespaces) == 0 {
+			delete(p.imageMap, imageKey) // Scanned, never uploaded, and no longer running
 			continue
 		}
 		for ns := range cached.namespaces {
 			if activeInNs, ok := nsActiveIDs[ns]; !ok {
-				p.imageRemoved(imgID, ns) // Entire namespace has no active images anymore
-			} else if _, stillRunning := activeInNs[imgID]; !stillRunning {
-				p.imageRemoved(imgID, ns) // Image is no longer running in this specific namespace
+				delete(p.imageMap[imageKey].namespaces, ns) // Entire namespace has no active images anymore
+			} else if _, stillRunning := activeInNs[imageKey]; !stillRunning {
+				delete(p.imageMap[imageKey].namespaces, ns) // Image is no longer running in this specific namespace
+			}
+		}
+		if len(cached.namespaces) == 0 {
+			if _, running := globalActiveIDs[imageKey]; !running {
+				delete(p.imageMap, imageKey)
 			}
 		}
 	}
@@ -910,14 +1076,29 @@ func (p *Processor) executeSyftScansInternal(pods []libk8s.PodInfo, allImages ma
 		var removableImages []*target.TargetImage
 		for _, targetImg := range targetImages {
 			var isActive bool
+			key := platformImageKey(targetImg.ImageID, targetImg.Platform)
 			if !t.IsNamespaceAware() || targetImg.Namespace == "" {
-				_, isActive = globalActiveIDs[targetImg.ImageID]
+				_, isActive = globalActiveIDs[key]
+				if targetImg.Platform == "" {
+					_, isActive = globalActiveRawIDs[targetImg.ImageID]
+				}
 			} else if nsSet, ok := nsActiveIDs[targetImg.Namespace]; ok {
-				_, isActive = nsSet[targetImg.ImageID]
+				_, isActive = nsSet[key]
+				if targetImg.Platform == "" {
+					_, isActive = nsActiveRawIDs[targetImg.Namespace][targetImg.ImageID]
+				}
 			}
 
 			if !isActive {
-				removableImages = append(removableImages, targetImg)
+				orphan := *targetImg
+				namespace := ""
+				if t.IsNamespaceAware() {
+					namespace = targetImg.Namespace
+				}
+				if stopped, ok := stopTimes[removalKey{namespace: namespace, imageID: targetImg.ImageID, platform: targetImg.Platform}]; ok {
+					orphan.RemovedAt = stopped
+				}
+				removableImages = append(removableImages, &orphan)
 				logrus.Debugf("Image %s marked for removal in namespace %s", targetImg.ImageID, targetImg.Namespace)
 			}
 		}
@@ -974,7 +1155,16 @@ func getChangedContainers(oldPod, newPod libk8s.PodInfo) ([]*libk8s.ContainerInf
 	addedContainers := make([]*libk8s.ContainerInfo, 0)
 	removedContainers := make([]*libk8s.ContainerInfo, 0)
 	for _, c := range newPod.Containers {
-		if !containsContainerImage(oldPod.Containers, c.Image.ImageID) {
+		matchesPrevious := false
+		for _, old := range oldPod.Containers {
+			if old.Name == c.Name && old.Image.ImageID == c.Image.ImageID {
+				matchesPrevious = true
+				break
+			}
+		}
+		if !matchesPrevious ||
+			kubernetes.ObservedConfigFromPodInfo(oldPod, c.Name) != kubernetes.ObservedConfigFromPodInfo(newPod, c.Name) ||
+			kubernetes.ObservedContainerIDFromPodInfo(oldPod, c.Name) != kubernetes.ObservedContainerIDFromPodInfo(newPod, c.Name) {
 			addedContainers = append(addedContainers, c)
 		}
 	}
@@ -989,8 +1179,12 @@ func getChangedContainers(oldPod, newPod libk8s.PodInfo) ([]*libk8s.ContainerInf
 }
 
 func containsImage(images []*target.TargetImage, namespace string, image string) bool {
+	return containsPlatformImage(images, namespace, image, "")
+}
+
+func containsPlatformImage(images []*target.TargetImage, namespace, image, platform string) bool {
 	for _, i := range images {
-		if i.ImageID == image && (namespace == "" || i.Namespace == namespace) {
+		if i.ImageID == image && (i.Platform == platform || i.Platform == "") && (namespace == "" || i.Namespace == namespace) {
 			return true
 		}
 	}
@@ -1002,11 +1196,14 @@ func containsImage(images []*target.TargetImage, namespace string, image string)
 // cluster from every container of every pod. It must not depend on whether a
 // pod needs analysis: an image whose container is already annotated still
 // runs and must stay in the set, otherwise its SBOM is removed as an orphan.
-func collectAllImages(pods []libk8s.PodInfo) map[string][]*liboci.RegistryImage {
-	allImages := make(map[string][]*liboci.RegistryImage)
+func collectAllImages(pods []libk8s.PodInfo) map[string][]*target.TargetImage {
+	allImages := make(map[string][]*target.TargetImage)
 	for _, info := range pods {
 		for _, c := range info.Containers {
-			allImages[info.PodNamespace] = append(allImages[info.PodNamespace], c.Image)
+			allImages[info.PodNamespace] = append(allImages[info.PodNamespace], &target.TargetImage{
+				RegistryImage: c.Image,
+				Platform:      kubernetes.ContainerPlatformFromPodInfo(info, c.Name),
+			})
 		}
 	}
 
@@ -1029,8 +1226,8 @@ func containsContainerImage(containers []*libk8s.ContainerInfo, image string) bo
 //   - deleted == true (pod delete event): the latest FinishedAt of the current terminated state,
 //     but only if every removed container using that image has terminated; otherwise (e.g. forced
 //     deletion, eviction: the container is still reported as running) the pod's DeletionTimestamp.
-//   - deleted == false (in-place image update): the container name now runs the new image, so the
-//     old instance's end is in LastTerminationState.
+//   - deleted == false: use the current terminated state when it belongs to the removed image;
+//     otherwise use LastTerminationState for an in-place image update.
 //
 // Grouping by ImageID ensures that an earlier-terminated init container or sidecar never pulls
 // back the stop time of another image, or of a still-running container using the same image.
@@ -1064,6 +1261,11 @@ func containerStopTimesByImage(pod *corev1.Pod, containers []*libk8s.ContainerIn
 			term := st.LastTerminationState.Terminated
 			if deleted {
 				term = st.State.Terminated
+			} else if st.State.Terminated != nil {
+				parts := strings.Split(st.ImageID, "://")
+				if parts[len(parts)-1] == imageID {
+					term = st.State.Terminated
+				}
 			}
 			if term == nil || term.FinishedAt.IsZero() {
 				allTerminated = false
@@ -1091,8 +1293,33 @@ func containerStopTimesByImage(pod *corev1.Pod, containers []*libk8s.ContainerIn
 	return result
 }
 
-func (p *Processor) cleanupImagesIfNeeded(removedContainers []*libk8s.ContainerInfo, namespace string, allPods []interface{}, removedAtByImage map[string]time.Time) {
+func (p *Processor) cleanupImagesIfNeeded(removedContainers []*libk8s.ContainerInfo, namespace, platform string, allPods []interface{}, removedAtByImage map[string]time.Time) {
 	if len(removedContainers) == 0 {
+		return
+	}
+
+	livePods := make([]libk8s.PodInfo, 0, len(allPods))
+	for _, po := range allPods {
+		pod, ok := po.(*corev1.Pod)
+		if !ok {
+			logrus.Warn("Unexpected pod in informer inventory; skipping orphan cleanup")
+			return
+		}
+		info := p.K8s.ExtractPodInfos(*pod)
+		if !kubernetes.PodImageInventoryComplete(info) {
+			logrus.Warnf("Container status or running image ID is unavailable for pod %s/%s; skipping orphan cleanup", pod.Namespace, pod.Name)
+			return
+		}
+		if len(info.Containers) == 0 {
+			continue
+		}
+		if _, err := p.K8s.EnsurePodPlatform(p.runCtx(), &info); err != nil {
+			logrus.WithError(err).Warnf("Cannot determine platform for live pod %s/%s; skipping orphan cleanup", pod.Namespace, pod.Name)
+			return
+		}
+		livePods = append(livePods, info)
+	}
+	if !p.verifyInventoryPlatforms(livePods) {
 		return
 	}
 
@@ -1103,19 +1330,19 @@ func (p *Processor) cleanupImagesIfNeeded(removedContainers []*libk8s.ContainerI
 		foundInNamespace := false
 		foundInCluster := false
 
-		for _, po := range allPods {
-			pod, ok := po.(*corev1.Pod)
-			if !ok {
-				continue
-			}
-
-			info := p.K8s.Client.ExtractPodInfos(*pod)
-			if containsContainerImage(info.Containers, c.Image.ImageID) {
+		for _, info := range livePods {
+			for _, live := range info.Containers {
+				if kubernetes.ContainerPlatformFromPodInfo(info, live.Name) != platform || live.Image.ImageID != c.Image.ImageID {
+					continue
+				}
 				foundInCluster = true
-				if pod.Namespace == namespace {
+				if info.PodNamespace == namespace {
 					foundInNamespace = true
 					break
 				}
+			}
+			if foundInNamespace {
+				break
 			}
 		}
 
@@ -1123,11 +1350,12 @@ func (p *Processor) cleanupImagesIfNeeded(removedContainers []*libk8s.ContainerI
 		if !foundInNamespace {
 			namespaceOrphans = append(namespaceOrphans, &target.TargetImage{
 				RegistryImage: c.Image,
+				Platform:      platform,
 				Namespace:     namespace,
 				RemovedAt:     removedAtByImage[c.Image.ImageID],
 			})
 			// Remove only this namespace association from the cache. If no other namespace uses it, ImageRemoved automatically deletes the whole entry.
-			p.imageRemoved(c.Image.ImageID, namespace)
+			p.imageRemovedForPlatform(c.Image.ImageID, platform, namespace)
 			logrus.Debugf("Image %s marked for removal in namespace %s", c.Image.ImageID, namespace)
 		}
 
@@ -1135,6 +1363,7 @@ func (p *Processor) cleanupImagesIfNeeded(removedContainers []*libk8s.ContainerI
 		if !foundInCluster {
 			globalOrphans = append(globalOrphans, &target.TargetImage{
 				RegistryImage: c.Image,
+				Platform:      platform,
 				Namespace:     "",
 				RemovedAt:     removedAtByImage[c.Image.ImageID],
 			})
@@ -1172,7 +1401,8 @@ func (p *Processor) handleOrphanImages(t target.Target, images []*target.TargetI
 		seen := make(map[string]*target.TargetImage, len(images))
 		actualOrphanedImages = make([]*target.TargetImage, 0, len(images))
 		for _, img := range images {
-			if merged, exists := seen[img.ImageID]; exists {
+			key := platformImageKey(img.ImageID, img.Platform)
+			if merged, exists := seen[key]; exists {
 				// The image stopped running when its last instance stopped.
 				if img.RemovedAt.After(merged.RemovedAt) {
 					merged.RemovedAt = img.RemovedAt
@@ -1181,10 +1411,11 @@ func (p *Processor) handleOrphanImages(t target.Target, images []*target.TargetI
 			}
 			merged := &target.TargetImage{
 				RegistryImage: img.RegistryImage,
+				Platform:      img.Platform,
 				Namespace:     "",
 				RemovedAt:     img.RemovedAt,
 			}
-			seen[img.ImageID] = merged
+			seen[key] = merged
 			actualOrphanedImages = append(actualOrphanedImages, merged)
 		}
 	}
@@ -1281,6 +1512,10 @@ func (p *Processor) reconcileInformer(informer podInformer) {
 }
 
 func (p *Processor) reconcilePods(validPods []libk8s.PodInfo) {
+	p.reconcilePodsWithEvent(validPods, nil, false)
+}
+
+func (p *Processor) reconcilePodsWithEvent(validPods []libk8s.PodInfo, eventPod *corev1.Pod, deleted bool) {
 	type loadedTarget struct {
 		target target.Target
 		images []*target.TargetImage
@@ -1299,21 +1534,52 @@ func (p *Processor) reconcilePods(validPods []libk8s.PodInfo) {
 	}
 
 	if len(activeTargets) == 0 {
+		p.lastInventory = nil
 		return
 	}
 
 	allTargetsLoaded := len(activeTargets) == len(p.Targets)
 
+	inventoryComplete := true
+	knownPods := make([]libk8s.PodInfo, 0, len(validPods))
+	for _, info := range validPods {
+		if !kubernetes.PodImageInventoryComplete(info) {
+			logrus.Warnf("Container status or running image ID is unavailable for pod %s/%s; inventory is incomplete", info.PodNamespace, info.PodName)
+			inventoryComplete = false
+		}
+		if len(info.Containers) == 0 {
+			continue
+		}
+		if _, err := p.K8s.EnsurePodPlatform(p.runCtx(), &info); err != nil {
+			logrus.WithError(err).Warnf("Cannot determine platform for pod %s/%s; inventory is incomplete", info.PodNamespace, info.PodName)
+			inventoryComplete = false
+			continue
+		}
+		knownPods = append(knownPods, info)
+	}
+	if inventoryComplete {
+		inventoryComplete = p.verifyInventoryPlatforms(knownPods)
+	}
+
 	missingPods := make([]libk8s.PodInfo, 0)
 	drift := make(map[string]map[target.Target]struct{})
-	for _, info := range validPods {
+	for _, info := range knownPods {
 		for _, c := range info.Containers {
 			for _, lt := range activeTargets {
+				if !inventoryComplete {
+					key := podKey(info)
+					if drift[key] == nil {
+						drift[key] = make(map[target.Target]struct{})
+						missingPods = append(missingPods, info)
+					}
+					drift[key][lt.target] = struct{}{}
+					continue
+				}
 				if !target.SupportsDriftDetection(lt.target) {
 					// Targets without an inventory (e.g. OCI) can't report external drift on
 					// already-processed pods, so skip them once the container is annotated or
 					// cached for this namespace. Unannotated pods still need their initial upload.
-					alreadyInNs, _ := p.getCachedAttestations(info.PodNamespace, c.Image.ImageID)
+					alreadyInNs, _ := p.getCachedAttestationsForPlatform(info.PodNamespace, c.Image.ImageID, kubernetes.ContainerPlatformFromPodInfo(info, c.Name))
 					if p.K8s.HasAnnotation(info.Annotations, c) || alreadyInNs {
 						continue
 					}
@@ -1322,7 +1588,7 @@ func (p *Processor) reconcilePods(validPods []libk8s.PodInfo) {
 					if lt.target.IsNamespaceAware() {
 						expectedNs = info.PodNamespace
 					}
-					if containsImage(lt.images, expectedNs, c.Image.ImageID) {
+					if containsPlatformImage(lt.images, expectedNs, c.Image.ImageID, kubernetes.ContainerPlatformFromPodInfo(info, c.Name)) {
 						continue
 					}
 				}
@@ -1337,13 +1603,20 @@ func (p *Processor) reconcilePods(validPods []libk8s.PodInfo) {
 		}
 	}
 
-	allImages := collectAllImages(validPods)
+	allImages := collectAllImages(knownPods)
 	// Reuse preloaded target images for orphan reconciliation when no pods were
 	// re-scanned; otherwise reload so newly uploaded images are reflected.
 	if len(missingPods) > 0 {
 		preloaded = nil
 	}
-	p.executeSyftScansInternal(missingPods, allImages, drift, preloaded, allTargetsLoaded)
+	var stopTimes map[removalKey]time.Time
+	if inventoryComplete {
+		stopTimes = verifiedStopTimes(p.lastInventory, eventPod, deleted)
+		p.lastInventory = snapshotRunningContainers(knownPods)
+	} else {
+		p.lastInventory = nil
+	}
+	p.executeSyftScansInternal(missingPods, allImages, drift, preloaded, allTargetsLoaded, inventoryComplete, stopTimes)
 }
 
 func (p *Processor) collectValidPods(informer podInformer) []libk8s.PodInfo {
@@ -1352,13 +1625,17 @@ func (p *Processor) collectValidPods(informer podInformer) []libk8s.PodInfo {
 	for _, po := range pods {
 		pod, ok := po.(*corev1.Pod)
 		if !ok {
+			logrus.Warn("Unexpected pod in informer inventory; skipping orphan cleanup")
+			incomplete := libk8s.PodInfo{}
+			kubernetes.MarkInventoryIncomplete(&incomplete)
+			validPods = append(validPods, incomplete)
 			continue
 		}
 		if !p.isNamespaceAllowed(pod.Namespace) {
 			logrus.Tracef("Skipping pod %s/%s during sync - namespace not in allowed list", pod.Namespace, pod.Name)
 			continue
 		}
-		validPods = append(validPods, p.K8s.Client.ExtractPodInfos(*pod))
+		validPods = append(validPods, p.K8s.ExtractPodInfos(*pod))
 	}
 	return validPods
 }

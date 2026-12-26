@@ -1,0 +1,55 @@
+# Optional example for the standard deployment's default/sbom-operator account.
+# Do not apply before reviewing the agent identity, signer and audit controls.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sbom-node-agent-discovery
+  namespace: security
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    resourceNames: ["sbom-node-agent"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["sbom-node-agent"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sbom-node-agent-discovery
+  namespace: security
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sbom-node-agent-discovery
+subjects:
+  - kind: ServiceAccount
+    name: sbom-operator
+    namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sbom-node-agent-tokenreview
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sbom-node-agent-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sbom-node-agent-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: sbom-operator
+    namespace: default

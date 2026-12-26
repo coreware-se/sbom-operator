@@ -1,0 +1,25 @@
+# DESIGN FRAGMENT ONLY: merge into the operator Pod spec after review.
+# It is not a Kubernetes resource and cannot be applied independently.
+serviceAccountName: "@@OPERATOR_SERVICE_ACCOUNT@@"
+volumes:
+  - name: node-evidence-client-identity
+    projected:
+      defaultMode: 0440
+      sources:
+        - podCertificate:
+            signerName: "@@POD_CERT_SIGNER@@"
+            keyType: ECDSAP256
+            credentialBundlePath: bundle.pem
+            userAnnotations:
+              "@@POD_CERT_SIGNER@@-san": "${pod.name}.${pod.namespace}.pod.${cluster.fqdn}"
+              "@@POD_CERT_SIGNER@@-eku": "client"
+              "@@POD_CERT_SIGNER@@-uris": "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}"
+  - name: node-evidence-server-trust
+    projected:
+      sources:
+        - clusterTrustBundle:
+            signerName: "@@POD_CERT_SIGNER@@"
+            labelSelector:
+              matchLabels:
+                sbom-operator.io/trust-set: "@@TRUST_SET@@"
+            path: ca.crt

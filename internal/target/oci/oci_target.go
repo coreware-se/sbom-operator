@@ -2,8 +2,10 @@ package oci
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 
+	"github.com/anchore/stereoscope/pkg/image"
 	"github.com/ckotzbauer/sbom-operator/internal"
 	"github.com/ckotzbauer/sbom-operator/internal/oci"
 	"github.com/ckotzbauer/sbom-operator/internal/target"
@@ -76,6 +78,12 @@ func (g *OciTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext)
 		logrus.WithError(err).Error("failed to create tag")
 		return err
 	}
+	if tctx.Platform != "" {
+		dstRef, err = platformTag(dstRef, tctx.Platform)
+		if err != nil {
+			return err
+		}
+	}
 
 	sbomType := oci.GetMediaType(g.sbomFormat)
 	logrus.Debugf("Uploading SBOM file for [%s] to [%s] with mediaType [%s]", ref.Name(), dstRef.Name(), sbomType)
@@ -91,6 +99,15 @@ func (g *OciTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext)
 	}
 
 	return err
+}
+
+func platformTag(ref name.Tag, platform string) (name.Tag, error) {
+	parsed, err := image.NewPlatform(platform)
+	if err != nil || parsed.String() != platform {
+		return name.Tag{}, fmt.Errorf("invalid platform %q", platform)
+	}
+	hash := sha256.Sum256([]byte(platform))
+	return name.NewTag(fmt.Sprintf("%s:%s-%x", ref.Context().Name(), ref.TagStr(), hash[:16]))
 }
 
 func (g *OciTarget) LoadImages(ctx context.Context) ([]*target.TargetImage, error) {

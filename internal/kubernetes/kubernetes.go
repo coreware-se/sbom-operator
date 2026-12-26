@@ -7,6 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anchore/stereoscope/pkg/image"
+	"github.com/ckotzbauer/libk8soci/pkg/util"
+	"github.com/ckotzbauer/sbom-operator/internal/nodeevidence"
 	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 
 	libk8s "github.com/ckotzbauer/libk8soci/pkg/kubernetes"
 	"github.com/ckotzbauer/libk8soci/pkg/oci"
@@ -25,22 +29,45 @@ type KubeClient struct {
 	Client             *libk8s.KubeClient
 	ignoreAnnotations  bool
 	fallbackPullSecret []*oci.KubeCreds
+	nodeEvidence       NodeEvidenceResolver
+}
+
+type NodeEvidenceResolver interface {
+	Resolve(context.Context, string, string) (string, error)
+}
+
+func (client *KubeClient) SetNodeEvidenceResolver(resolver NodeEvidenceResolver) {
+	client.nodeEvidence = resolver
 }
 
 var (
 	AnnotationTemplate = "ckotzbauer.sbom-operator.io/%s"
+	podNodeNameKey     = "sbom-operator.internal/node-name"
 	/* #nosec */
 	jobSecretName       = "sbom-operator-job-config"
 	JobName             = "sbom-operator-job"
 	updatePodMaxRetries = 3
 )
 
+const PodPlatformAnnotationKey = "sbom-operator.internal/platform"
+const podImageInventoryIncompleteKey = "sbom-operator.internal/image-inventory-incomplete"
+const podImageConfigPrefix = "sbom-operator.internal/image-config/"
+const podImageConfigEvidenceKey = "sbom-operator.internal/image-config-evidence"
+const podContainerIDPrefix = "sbom-operator.internal/container-id/"
+const podEvidenceOriginPrefix = "sbom-operator.internal/evidence-origin/"
+const podContainerPlatformPrefix = "sbom-operator.internal/container-platform/"
+const podUIDKey = "sbom-operator.internal/pod-uid"
+
 func NewClient(ignoreAnnotations bool, fallbackPullSecretName string) *KubeClient {
 	client := libk8s.NewClient()
 
 	sbomOperatorNamespace := os.Getenv("POD_NAMESPACE")
 	fallbackPullSecret := loadFallbackPullSecret(client, sbomOperatorNamespace, fallbackPullSecretName)
-	return &KubeClient{Client: client, ignoreAnnotations: ignoreAnnotations, fallbackPullSecret: fallbackPullSecret}
+	return &KubeClient{
+		Client:             client,
+		ignoreAnnotations:  ignoreAnnotations,
+		fallbackPullSecret: fallbackPullSecret,
+	}
 }
 
 // transformPod strips the cached pod to what the processor reads. The containers' names and
@@ -54,16 +81,19 @@ func transformPod(x interface{}) (interface{}, error) {
 			ObjectMeta: meta.ObjectMeta{
 				Name:        pod.Name,
 				Namespace:   pod.Namespace,
+				UID:         pod.UID,
 				Annotations: pod.Annotations,
 				Labels:      pod.Labels,
 			},
 			Status: corev1.PodStatus{
+				Phase:                      pod.Status.Phase,
 				InitContainerStatuses:      pod.Status.InitContainerStatuses,
 				EphemeralContainerStatuses: pod.Status.EphemeralContainerStatuses,
 				ContainerStatuses:          pod.Status.ContainerStatuses,
 			},
 			Spec: corev1.PodSpec{
 				ImagePullSecrets:    pod.Spec.ImagePullSecrets,
+				NodeName:            pod.Spec.NodeName,
 				Containers:          containerImages(pod.Spec.Containers),
 				InitContainers:      containerImages(pod.Spec.InitContainers),
 				EphemeralContainers: ephemeralContainerImages(pod.Spec.EphemeralContainers),
@@ -158,17 +188,272 @@ func (client *KubeClient) InjectPullSecrets(pod libk8s.PodInfo) {
 	}
 }
 
-func (client *KubeClient) LoadImageInfos(namespaces []corev1.Namespace, podLabelSelector string) ([]libk8s.PodInfo, map[string][]*oci.RegistryImage) {
-	podInfos := client.Client.LoadPodInfos(namespaces, podLabelSelector)
-	allImages := make(map[string][]*oci.RegistryImage, 0)
-
-	for _, pod := range podInfos {
-		for _, container := range pod.Containers {
-			allImages[pod.PodNamespace] = append(allImages[pod.PodNamespace], container.Image)
+func (client *KubeClient) LoadImageInfos(namespaces []corev1.Namespace, podLabelSelector string) ([]libk8s.PodInfo, bool) {
+	podInfos := make([]libk8s.PodInfo, 0)
+	inventoryComplete := true
+	selector := util.Unescape(podLabelSelector)
+	for _, namespace := range namespaces {
+		pods, err := client.Client.Client.CoreV1().Pods(namespace.Name).List(context.Background(), meta.ListOptions{LabelSelector: selector})
+		if err != nil {
+			logrus.WithError(err).Errorf("Failed to list pods in namespace %s; inventory is incomplete", namespace.Name)
+			inventoryComplete = false
+			continue
+		}
+		for _, pod := range pods.Items {
+			info := client.ExtractPodInfos(pod)
+			if !PodImageInventoryComplete(info) {
+				logrus.Warnf("Container status or running image ID is unavailable for pod %s/%s; inventory is incomplete", namespace.Name, pod.Name)
+				inventoryComplete = false
+			}
+			if len(info.Containers) > 0 {
+				if _, err := client.EnsurePodPlatform(context.Background(), &info); err != nil {
+					logrus.WithError(err).Warnf("Cannot determine platform for pod %s/%s; inventory is incomplete", namespace.Name, pod.Name)
+					inventoryComplete = false
+				}
+			}
+			podInfos = append(podInfos, info)
 		}
 	}
 
-	return podInfos, allImages
+	return podInfos, inventoryComplete
+}
+
+func (client *KubeClient) ExtractPodInfos(pod corev1.Pod) libk8s.PodInfo {
+	incomplete := false
+	if pod.Spec.NodeName != "" && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+		statusNames := make(map[string]struct{})
+		for _, statuses := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses} {
+			for _, status := range statuses {
+				statusNames[status.Name] = struct{}{}
+			}
+		}
+		for _, container := range pod.Spec.Containers {
+			if _, ok := statusNames[container.Name]; !ok {
+				incomplete = true
+			}
+		}
+		for _, container := range pod.Spec.InitContainers {
+			if _, ok := statusNames[container.Name]; !ok {
+				incomplete = true
+			}
+		}
+		for _, container := range pod.Spec.EphemeralContainers {
+			if _, ok := statusNames[container.Name]; !ok {
+				incomplete = true
+			}
+		}
+	}
+	runningStatuses := func(statuses []corev1.ContainerStatus) []corev1.ContainerStatus {
+		running := make([]corev1.ContainerStatus, 0, len(statuses))
+		for _, status := range statuses {
+			if status.State.Running == nil {
+				continue
+			}
+			if status.ImageID == "" {
+				incomplete = true
+			}
+			running = append(running, status)
+		}
+		return running
+	}
+	pod.Status.ContainerStatuses = runningStatuses(pod.Status.ContainerStatuses)
+	pod.Status.InitContainerStatuses = runningStatuses(pod.Status.InitContainerStatuses)
+	pod.Status.EphemeralContainerStatuses = runningStatuses(pod.Status.EphemeralContainerStatuses)
+	info := client.Client.ExtractPodInfos(pod)
+	annotations := make(map[string]string, len(info.Annotations)+1)
+	for key, value := range info.Annotations {
+		if !strings.HasPrefix(key, podImageConfigPrefix) && !strings.HasPrefix(key, podContainerIDPrefix) &&
+			!strings.HasPrefix(key, podEvidenceOriginPrefix) && !strings.HasPrefix(key, podContainerPlatformPrefix) &&
+			key != podImageConfigEvidenceKey && key != podUIDKey {
+			annotations[key] = value
+		}
+	}
+	info.Annotations = annotations
+	delete(info.Annotations, podNodeNameKey)
+	delete(info.Annotations, PodPlatformAnnotationKey)
+	delete(info.Annotations, podImageInventoryIncompleteKey)
+	info.Annotations[podNodeNameKey] = pod.Spec.NodeName
+	info.Annotations[podUIDKey] = string(pod.UID)
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses} {
+		for _, status := range statuses {
+			if isConfigDigest(status.Image) {
+				info.Annotations[podImageConfigPrefix+status.Name] = status.Image
+			}
+			if id, ok := strings.CutPrefix(status.ContainerID, "containerd://"); ok && nodeevidence.ValidContainerID(id) {
+				info.Annotations[podContainerIDPrefix+status.Name] = id
+			}
+		}
+	}
+	if incomplete {
+		info.Annotations[podImageInventoryIncompleteKey] = "true"
+	}
+	return info
+}
+
+func PodImageInventoryComplete(pod libk8s.PodInfo) bool {
+	return pod.Annotations[podImageInventoryIncompleteKey] != "true"
+}
+
+func PlatformFromPodInfo(pod libk8s.PodInfo) string {
+	return pod.Annotations[PodPlatformAnnotationKey]
+}
+
+func ContainerPlatformFromPodInfo(pod libk8s.PodInfo, name string) string {
+	if platform := pod.Annotations[podContainerPlatformPrefix+name]; platform != "" {
+		return platform
+	}
+	return PlatformFromPodInfo(pod)
+}
+
+func SetContainerPlatform(pod *libk8s.PodInfo, name, platform string) {
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[podContainerPlatformPrefix+name] = platform
+}
+
+func MarkInventoryIncomplete(pod *libk8s.PodInfo) {
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[podImageInventoryIncompleteKey] = "true"
+}
+
+// ConfigDigestFromPodInfo returns only runtime evidence verified for this kubelet/CRI combination.
+func ConfigDigestFromPodInfo(pod libk8s.PodInfo, containerName string) string {
+	if pod.Annotations[podImageConfigEvidenceKey] != "true" {
+		return ""
+	}
+	return pod.Annotations[podImageConfigPrefix+containerName]
+}
+
+func ObservedConfigFromPodInfo(pod libk8s.PodInfo, containerName string) string {
+	return pod.Annotations[podImageConfigPrefix+containerName]
+}
+
+func ObservedContainerIDFromPodInfo(pod libk8s.PodInfo, containerName string) string {
+	return pod.Annotations[podContainerIDPrefix+containerName]
+}
+
+func PodUIDFromPodInfo(pod libk8s.PodInfo) string {
+	return pod.Annotations[podUIDKey]
+}
+
+func (client *KubeClient) ResolveRuntimeEvidence(ctx context.Context, pod *libk8s.PodInfo) {
+	if client.nodeEvidence == nil || pod.Annotations[podImageConfigEvidenceKey] != "true" {
+		return
+	}
+	for _, container := range pod.Containers {
+		if ConfigDigestFromPodInfo(*pod, container.Name) != "" {
+			continue
+		}
+		id := ObservedContainerIDFromPodInfo(*pod, container.Name)
+		if id == "" || pod.Annotations[podUIDKey] == "" {
+			logrus.Warnf("Container identity is unavailable for node evidence for %s/%s/%s", pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		digest, err := client.nodeEvidence.Resolve(ctx, pod.Annotations[podNodeNameKey], id)
+		if err != nil {
+			logrus.WithError(err).Warnf("Cannot obtain node evidence for container %s/%s/%s", pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		if !nodeevidence.ValidConfigDigest(digest) {
+			logrus.Warnf("Node evidence for container %s/%s/%s has an invalid digest", pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		live, err := client.Client.Client.CoreV1().Pods(pod.PodNamespace).Get(ctx, pod.PodName, meta.GetOptions{})
+		if err != nil {
+			logrus.WithError(err).Warnf("Cannot recheck container %s/%s/%s after node evidence", pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		if !sameRuntimeContainer(*pod, container, live) {
+			logrus.Warnf("Container %s/%s/%s changed while obtaining node evidence", pod.PodNamespace, pod.PodName, container.Name)
+			continue
+		}
+		pod.Annotations[podImageConfigPrefix+container.Name] = digest
+		pod.Annotations[podEvidenceOriginPrefix+container.Name] = "node"
+	}
+}
+
+func sameRuntimeContainer(pod libk8s.PodInfo, container *libk8s.ContainerInfo, live *corev1.Pod) bool {
+	if pod.Annotations[podUIDKey] == "" || pod.Annotations[podUIDKey] != string(live.UID) ||
+		pod.Annotations[podNodeNameKey] == "" || pod.Annotations[podNodeNameKey] != live.Spec.NodeName {
+		return false
+	}
+	id := ObservedContainerIDFromPodInfo(pod, container.Name)
+	if id == "" {
+		return false
+	}
+	for _, statuses := range [][]corev1.ContainerStatus{live.Status.ContainerStatuses, live.Status.InitContainerStatuses, live.Status.EphemeralContainerStatuses} {
+		for _, status := range statuses {
+			if status.Name == container.Name && status.State.Running != nil &&
+				status.ContainerID == "containerd://"+id &&
+				normalizeImageID(status.ImageID) == normalizeImageID(container.Image.ImageID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isConfigDigest(value string) bool {
+	if len(value) != len("sha256:")+64 || !strings.HasPrefix(value, "sha256:") {
+		return false
+	}
+	for _, c := range value[len("sha256:"):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// EnsurePodPlatform resolves the platform from the node actually running the pod.
+// It fails closed when Kubernetes has not assigned a node or reports incomplete node data.
+func (client *KubeClient) EnsurePodPlatform(ctx context.Context, pod *libk8s.PodInfo) (string, error) {
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	if nodeName := pod.Annotations[podNodeNameKey]; nodeName == "" {
+		platform := pod.Annotations[PodPlatformAnnotationKey]
+		if platform == "" {
+			return "", fmt.Errorf("pod %s/%s has no assigned node", pod.PodNamespace, pod.PodName)
+		}
+		parsed, err := image.NewPlatform(platform)
+		if err != nil {
+			return "", fmt.Errorf("pod %s/%s has invalid platform %q: %w", pod.PodNamespace, pod.PodName, platform, err)
+		}
+		return parsed.String(), nil
+	}
+	nodeName := pod.Annotations[podNodeNameKey]
+	if nodeName == "" {
+		return "", fmt.Errorf("pod %s/%s has no assigned node", pod.PodNamespace, pod.PodName)
+	}
+
+	node, err := client.Client.Client.CoreV1().Nodes().Get(ctx, nodeName, meta.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("could not get node %q for pod %s/%s: %w", nodeName, pod.PodNamespace, pod.PodName, err)
+	}
+	osName := strings.TrimSpace(node.Status.NodeInfo.OperatingSystem)
+	architecture := strings.TrimSpace(node.Status.NodeInfo.Architecture)
+	if osName == "" || architecture == "" {
+		return "", fmt.Errorf("node %q has incomplete platform data (os=%q, architecture=%q)", nodeName, osName, architecture)
+	}
+	platform, err := image.NewPlatform(osName + "/" + architecture)
+	if err != nil {
+		return "", fmt.Errorf("node %q reported unsupported platform %q: %w", nodeName, osName+"/"+architecture, err)
+	}
+
+	pod.Annotations[PodPlatformAnnotationKey] = platform.String()
+	delete(pod.Annotations, podImageConfigEvidenceKey)
+	// This combination's kubelet passes the CRI image field through, and containerd
+	// supplies the config ID there when no repository tag is available:
+	// https://github.com/k3s-io/containerd/blob/v2.3.4-k3s1/internal/cri/server/container_status.go
+	if node.Status.NodeInfo.ContainerRuntimeVersion == "containerd://2.3.4-k3s1" &&
+		node.Status.NodeInfo.KubeletVersion == "v1.37.1+k3s1" {
+		pod.Annotations[podImageConfigEvidenceKey] = "true"
+	}
+	return platform.String(), nil
 }
 
 func (client *KubeClient) UpdatePodAnnotation(pod libk8s.PodInfo, containerNames []string) {
@@ -196,6 +481,16 @@ func (client *KubeClient) updatePodAnnotation(pod libk8s.PodInfo, containerNames
 	for _, name := range containerNames {
 		toAnnotate[name] = true
 	}
+	expectedImages := make(map[string]string, len(pod.Containers))
+	for _, container := range pod.Containers {
+		if container != nil && container.Image != nil {
+			expectedImages[container.Name] = normalizeImageID(container.Image.ImageID)
+		}
+	}
+	platform := pod.Annotations[PodPlatformAnnotationKey]
+	if node := pod.Annotations[podNodeNameKey]; node != "" && node != newPod.Spec.NodeName {
+		return fmt.Errorf("pod %s/%s changed nodes during scanning", pod.PodNamespace, pod.PodName)
+	}
 
 	ann := newPod.Annotations
 	if ann == nil {
@@ -206,8 +501,22 @@ func (client *KubeClient) updatePodAnnotation(pod libk8s.PodInfo, containerNames
 	// containers are retried instead of being marked as processed.
 	annotateStatuses := func(statuses []corev1.ContainerStatus) {
 		for _, c := range statuses {
-			if toAnnotate[c.Name] && c.ImageID != "" {
-				ann[fmt.Sprintf(AnnotationTemplate, c.Name)] = normalizeImageID(c.ImageID)
+			config := ConfigDigestFromPodInfo(pod, c.Name)
+			currentConfig := ""
+			if pod.Annotations[podImageConfigEvidenceKey] == "true" && isConfigDigest(c.Image) {
+				currentConfig = c.Image
+			}
+			evidenceMatches := config == currentConfig
+			if pod.Annotations[podEvidenceOriginPrefix+c.Name] == "node" {
+				evidenceMatches = pod.Annotations[podUIDKey] != "" && pod.Annotations[podUIDKey] == string(newPod.UID) &&
+					ObservedContainerIDFromPodInfo(pod, c.Name) != "" &&
+					c.ContainerID == "containerd://"+ObservedContainerIDFromPodInfo(pod, c.Name)
+			}
+			if toAnnotate[c.Name] && c.ImageID != "" &&
+				(platform == "" || c.State.Running != nil) &&
+				(platform == "" || expectedImages[c.Name] == normalizeImageID(c.ImageID)) &&
+				(platform == "" || evidenceMatches) {
+				ann[fmt.Sprintf(AnnotationTemplate, c.Name)] = annotationValue(c.ImageID, ContainerPlatformFromPodInfo(pod, c.Name), config)
 			}
 		}
 	}
@@ -230,12 +539,27 @@ func (client *KubeClient) HasAnnotation(annotations map[string]string, container
 	if annotations == nil || client.ignoreAnnotations {
 		return false
 	}
+	if annotations[podNodeNameKey] != "" && annotations[PodPlatformAnnotationKey] == "" {
+		return false
+	}
 
 	if val, ok := annotations[fmt.Sprintf(AnnotationTemplate, container.Name)]; ok {
-		return normalizeImageID(val) == container.Image.ImageID
+		platform := ContainerPlatformFromPodInfo(libk8s.PodInfo{Annotations: annotations}, container.Name)
+		if platform == "" {
+			return normalizeImageID(val) == annotationValue(container.Image.ImageID, platform, "")
+		}
+		return val == annotationValue(container.Image.ImageID, platform, ConfigDigestFromPodInfo(libk8s.PodInfo{Annotations: annotations}, container.Name))
 	}
 
 	return false
+}
+
+func annotationValue(imageID, platform, config string) string {
+	normalized := normalizeImageID(imageID)
+	if platform == "" {
+		return normalized
+	}
+	return normalized + "#" + platform + "#config=" + config
 }
 
 // normalizeImageID strips the runtime-specific scheme prefix (e.g. docker-pullable://)
@@ -359,7 +683,7 @@ func mapToEnvVars(m map[string]string) []corev1.EnvVar {
 	return vars
 }
 
-func (client *KubeClient) CreateConfigMap(namespace, name, imageId string, data []byte) error {
+func (client *KubeClient) CreateConfigMap(namespace, name, imageId, platform string, data []byte) error {
 	cm := corev1.ConfigMap{
 		ObjectMeta: meta.ObjectMeta{
 			Name:      name,
@@ -369,13 +693,33 @@ func (client *KubeClient) CreateConfigMap(namespace, name, imageId string, data 
 			},
 			Annotations: map[string]string{
 				fmt.Sprintf(AnnotationTemplate, "image-id"): imageId,
+				fmt.Sprintf(AnnotationTemplate, "platform"): platform,
 			},
 		},
 		BinaryData: map[string][]byte{"sbom": data},
 	}
 
 	_, err := client.Client.Client.CoreV1().ConfigMaps(namespace).Create(context.Background(), &cm, meta.CreateOptions{})
-	return err
+	if !errors.IsAlreadyExists(err) {
+		return err
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := client.Client.Client.CoreV1().ConfigMaps(namespace).Get(context.Background(), name, meta.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.Labels["ckotzbauer.sbom-operator.io"] != "true" {
+			return fmt.Errorf("configmap %s/%s is not managed by the SBOM operator", namespace, name)
+		}
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations[fmt.Sprintf(AnnotationTemplate, "image-id")] = imageId
+		current.Annotations[fmt.Sprintf(AnnotationTemplate, "platform")] = platform
+		current.BinaryData = cm.BinaryData
+		_, err = client.Client.Client.CoreV1().ConfigMaps(namespace).Update(context.Background(), current, meta.UpdateOptions{})
+		return err
+	})
 }
 
 func (client *KubeClient) ListConfigMaps() ([]corev1.ConfigMap, error) {

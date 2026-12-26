@@ -33,7 +33,9 @@ func TestLoadImages_NamespaceMode(t *testing.T) {
 				"tags": [
 					{"name": "kubernetes-cluster=my-cluster/production"},
 					{"name": "sbom-operator"},
-					{"name": "raw-image-id=alpine@sha256:111"}
+					{"name": "sbom-operator-uploaded"},
+					{"name": "raw-image-id=alpine@sha256:111"},
+					{"name": "platform=linux/amd64"}
 				]}]`))
 			return
 		}
@@ -56,9 +58,10 @@ func TestLoadImages_NamespaceMode(t *testing.T) {
 	require.Len(t, images, 1)
 	assert.Equal(t, "alpine@sha256:111", images[0].ImageID)
 	assert.Equal(t, "production", images[0].Namespace)
+	assert.Equal(t, "linux/amd64", images[0].Platform)
 
 	// Check if cache for this namespace was filled (imageProjectMap)
-	nsMap, exists := g.imageProjectMap["alpine@sha256:111"]
+	nsMap, exists := g.imageProjectMap[dtrackImageKey("alpine@sha256:111", "linux/amd64")]
 	require.True(t, exists)
 	assert.Contains(t, nsMap["production"], projectUUID)
 }
@@ -100,6 +103,7 @@ func TestHandleProjectDeactivation_NamespaceMode(t *testing.T) {
 			{Name: "kubernetes-cluster=cluster-A/ns-production"},
 			{Name: "sbom-operator"},
 			{Name: "raw-image-id=shared@sha256:999"},
+			{Name: "platform=linux/amd64"},
 		},
 	}
 

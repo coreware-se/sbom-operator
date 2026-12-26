@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"github.com/ckotzbauer/sbom-operator/internal"
 	"github.com/ckotzbauer/sbom-operator/internal/daemon"
 	"github.com/ckotzbauer/sbom-operator/internal/kubernetes"
+	"github.com/ckotzbauer/sbom-operator/internal/nodeevidence"
 	"github.com/ckotzbauer/sbom-operator/internal/processor"
 	"github.com/ckotzbauer/sbom-operator/internal/syft"
 	"github.com/sirupsen/logrus"
@@ -26,6 +28,8 @@ var (
 )
 
 func newRootCmd() *cobra.Command {
+	var evidenceClient kubernetes.NodeEvidenceResolver
+	var evidenceKube *kubernetes.KubeClient
 	rootCmd := &cobra.Command{
 		Use:   "sbom-operator",
 		Short: "An operator for cataloguing all k8s-cluster-images to multiple targets.",
@@ -33,6 +37,66 @@ func newRootCmd() *cobra.Command {
 			internal.OperatorConfig = &internal.Config{}
 			if err := libstandard.DefaultInitializer(internal.OperatorConfig, cmd, "sbom-operator"); err != nil {
 				return err
+			}
+			if internal.OperatorConfig.JobImage != "" {
+				return fmt.Errorf("job-image mode does not support platform-aware SBOM generation; use in-process Syft")
+			}
+			var err error
+			sshClient, err := nodeevidence.FromSettings(
+				internal.OperatorConfig.NodeEvidenceSSHUser, internal.OperatorConfig.NodeEvidenceSSHKeyFile,
+				internal.OperatorConfig.NodeEvidenceSSHKnownHostsFile, internal.OperatorConfig.NodeEvidenceSSHHosts,
+			)
+			if err != nil {
+				return fmt.Errorf("configure node evidence: %w", err)
+			}
+			config := internal.OperatorConfig
+			podIdentity := config.NodeEvidenceAgentServiceAccount != "" || config.NodeEvidenceAgentDaemonSet != "" || config.NodeEvidenceAgentClusterDomain != ""
+			var agentClient kubernetes.NodeEvidenceResolver
+			if podIdentity {
+				if config.NodeEvidenceAgentNamespace == "" || config.NodeEvidenceAgentServiceAccount == "" ||
+					config.NodeEvidenceAgentDaemonSet == "" || config.NodeEvidenceAgentClusterDomain == "" {
+					return fmt.Errorf("pod agent identity requires namespace, service account, daemonset and cluster domain")
+				}
+				podClient, err := nodeevidence.NewPodAgentClient(config.NodeEvidenceAgentCertFile, config.NodeEvidenceAgentKeyFile,
+					config.NodeEvidenceAgentCAFile, func(ctx context.Context, node string) (nodeevidence.AgentEndpoint, error) {
+						if evidenceKube == nil {
+							return nodeevidence.AgentEndpoint{}, fmt.Errorf("Kubernetes client not initialized")
+						}
+						return evidenceKube.NodeAgentEndpoint(ctx, config.NodeEvidenceAgentNamespace, node,
+							config.NodeEvidenceAgentServiceAccount, config.NodeEvidenceAgentDaemonSet, config.NodeEvidenceAgentClusterDomain)
+					})
+				if err != nil {
+					return fmt.Errorf("configure node agent evidence: %w", err)
+				}
+				agentClient = podClient
+			} else {
+				var agentAddress func(context.Context, string) (string, error)
+				if config.NodeEvidenceAgentNamespace != "" {
+					agentAddress = func(ctx context.Context, node string) (string, error) {
+						if evidenceKube == nil {
+							return "", fmt.Errorf("Kubernetes client not initialized")
+						}
+						return evidenceKube.NodeAgentAddress(ctx, config.NodeEvidenceAgentNamespace, node)
+					}
+				}
+				legacyClient, err := nodeevidence.AgentClientFromSettings(config.NodeEvidenceAgentCertFile, config.NodeEvidenceAgentKeyFile,
+					config.NodeEvidenceAgentCAFile, agentAddress)
+				if err != nil {
+					return fmt.Errorf("configure node agent evidence: %w", err)
+				}
+				if legacyClient != nil {
+					agentClient = legacyClient
+				}
+			}
+			if sshClient != nil && agentClient != nil {
+				return fmt.Errorf("only one node evidence method may be configured")
+			}
+			evidenceClient = nil
+			if sshClient != nil {
+				evidenceClient = sshClient
+			}
+			if agentClient != nil {
+				evidenceClient = agentClient
 			}
 			// Fail fast in both modes (informer and cron) instead of failing on every run.
 			if len(kubernetes.NormalizeNamespaces(internal.OperatorConfig.Namespaces)) > 0 && internal.OperatorConfig.NamespaceLabelSelector != "" {
@@ -63,6 +127,10 @@ func newRootCmd() *cobra.Command {
 		},
 		Run: func(cmd *cobra.Command, args []string) {
 			printVersion()
+			evidenceKube = kubernetes.NewClient(internal.OperatorConfig.IgnoreAnnotations, internal.OperatorConfig.FallbackPullSecret)
+			if evidenceClient != nil {
+				evidenceKube.SetNodeEvidenceResolver(evidenceClient)
+			}
 
 			// Use the unified resolver (same result as PersistentPreRunE).
 			fv := syft.ResolveFormatVersionWithFamily(
@@ -71,11 +139,10 @@ func newRootCmd() *cobra.Command {
 			)
 
 			if internal.OperatorConfig.Cron != "" {
-				daemon.Start(internal.OperatorConfig.Cron, Version, &fv)
+				daemon.Start(internal.OperatorConfig.Cron, Version, &fv, evidenceKube)
 			} else {
-				k8s := kubernetes.NewClient(internal.OperatorConfig.IgnoreAnnotations, internal.OperatorConfig.FallbackPullSecret)
 				sy := syft.New(internal.OperatorConfig.Format, libstandard.ToMap(internal.OperatorConfig.RegistryProxies), Version, &fv, internal.OperatorConfig.StripCpes)
-				p := processor.New(k8s, sy)
+				p := processor.New(evidenceKube, sy)
 				p.ListenForPods()
 			}
 
@@ -111,7 +178,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().String(internal.ConfigKeyPodLabelSelector, "", "Kubernetes Label-Selector for pods.")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyNamespaceLabelSelector, "", "Kubernetes Label-Selector for namespaces.")
 	rootCmd.PersistentFlags().StringSlice(internal.ConfigKeyNamespaces, []string{}, "Kubernetes namespaces to scan. Only needs permissions on these namespaces (no cluster-wide access). Cannot be combined with namespace-label-selector.")
-	rootCmd.PersistentFlags().Bool(internal.ConfigKeyDeleteOrphanImages, true, "Set to false to disable automatic removal of orphan images")
+	rootCmd.PersistentFlags().Bool(internal.ConfigKeyDeleteOrphanImages, false, "Enable automatic removal of orphan images")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyDependencyTrackBaseUrl, "", "Dependency-Track base URL, e.g. 'https://dtrack.example.com'")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyDependencyTrackApiKey, "", "Dependency-Track API key")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyDependencyTrackWifTokenFile, "", "Dependency-Track: path of a projected service account token; enables workload identity federation instead of an API key")
@@ -124,7 +191,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().String(internal.ConfigKeyDependencyTrackDtrackParentProjectAnnotationKey, "", "Dependency-Track: kubernetes annotation-key for setting parent project")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyDependencyTrackDtrackProjectNameAnnotationKey, "", "Dependency-Track: kubernetes annotation-key for setting custom project name")
 	rootCmd.PersistentFlags().Bool(internal.ConfigKeyDependencyTrackUseShortName, false, "Dependency-Track: use short image name (without registry) for project names")
-	rootCmd.PersistentFlags().Bool(internal.ConfigKeyDependencyTrackManageProjectActiveStatus, false, "Dependency-Track: manage project active/isLatest status based on running pods. When enabled, orphaned projects are deactivated instead of deleted (the global --delete-orphan-images flag is bypassed for dtrack). Requires a parent project (--dtrack-parent-project-annotation-key or --dtrack-default-parent-project).")
+	rootCmd.PersistentFlags().Bool(internal.ConfigKeyDependencyTrackManageProjectActiveStatus, false, "Dependency-Track: manage project active status based on running pods. When enabled, orphaned projects are deactivated instead of deleted (the global --delete-orphan-images flag is bypassed for dtrack). Requires a parent project (--dtrack-parent-project-annotation-key or --dtrack-default-parent-project).")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyKubernetesClusterId, "default", "Kubernetes Cluster ID")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyJobImage, "", "Custom Job-Image")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyJobImagePullSecret, "", "Custom Job-Image-Pull-Secret")
@@ -146,6 +213,18 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().StringSlice(internal.ConfigKeySyftCatalogers, []string{}, "Syft cataloger selection expressions (e.g. 'golang,javascript' to select only those, '+sbom-cataloger' to add, or '-java-archive-cataloger' to remove from defaults).")
 	rootCmd.PersistentFlags().StringSlice(internal.ConfigKeySyftScopeRules, []string{}, "Syft cataloger scope rules in format 'scope:catalogers' (e.g. 'application:os,alpine' to apply to specific scopes). The scope is obtained from SBOM attestations (only if `--fetch-oci-attestations` is specified).")
 	rootCmd.PersistentFlags().String(internal.ConfigKeyReconcileInterval, "0s", "Interval at which running pods are reconciled against configured targets to heal external drift in informer mode (e.g. 30m, 1h). 0s disables periodic reconciliation.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyRetryInterval, "5m", "Interval for retrying failed scans and uploads; 0s disables retries.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceSSHUser, "", "SSH user for the optional restricted node evidence helper.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceSSHKeyFile, "", "Path to the optional node evidence SSH private key.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceSSHKnownHostsFile, "", "Path to the pinned known-hosts file for node evidence SSH.")
+	rootCmd.PersistentFlags().StringSlice(internal.ConfigKeyNodeEvidenceSSHHosts, nil, "Explicit node=host:port mappings for node evidence SSH.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentCertFile, "", "Client certificate for node evidence agents.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentKeyFile, "", "Client private key for node evidence agents.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentCAFile, "", "CA file for node evidence agent certificates.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentNamespace, "", "Namespace for node evidence agent pod discovery.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentServiceAccount, "", "Service account for experimental pod-bound agent identity.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentDaemonSet, "", "DaemonSet for experimental pod-bound agent identity.")
+	rootCmd.PersistentFlags().String(internal.ConfigKeyNodeEvidenceAgentClusterDomain, "", "Signer cluster DNS domain for experimental pod-bound agent identity.")
 	return rootCmd
 }
 

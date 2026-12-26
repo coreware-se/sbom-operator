@@ -2,6 +2,7 @@ package configmap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	libk8s "github.com/ckotzbauer/libk8soci/pkg/oci"
@@ -37,17 +38,19 @@ func (g *ConfigMapTarget) ProcessSbom(ctx context.Context, tctx *target.TargetCo
 		return err
 	}
 
+	var result error
 	for _, container := range tctx.Containers {
 		name := fmt.Sprintf("%s-%s", tctx.Pod.PodName, container.Name)
-		err = g.k8s.CreateConfigMap(tctx.Pod.PodNamespace, name, tctx.Image.ImageID, compressed)
+		err = g.k8s.CreateConfigMap(tctx.Pod.PodNamespace, name, tctx.Image.ImageID, tctx.Platform, compressed)
 		if err != nil {
 			logrus.WithError(err).Errorf("Could not create configmap %s/%s.", tctx.Pod.PodNamespace, name)
+			result = errors.Join(result, err)
 		} else {
 			logrus.Debugf("Created configmap %s/%s.", tctx.Pod.PodNamespace, name)
 		}
 	}
 
-	return err
+	return result
 }
 
 func (g *ConfigMapTarget) LoadImages(ctx context.Context) ([]*target.TargetImage, error) {
@@ -60,7 +63,11 @@ func (g *ConfigMapTarget) LoadImages(ctx context.Context) ([]*target.TargetImage
 	images := make([]*target.TargetImage, 0)
 	for _, c := range configMaps {
 		if imageId, ok := c.Annotations[fmt.Sprintf(kubernetes.AnnotationTemplate, "image-id")]; ok {
-			images = append(images, &target.TargetImage{RegistryImage: &libk8s.RegistryImage{ImageID: imageId}, Namespace: c.Namespace})
+			platform := c.Annotations[fmt.Sprintf(kubernetes.AnnotationTemplate, "platform")]
+			if platform == "" {
+				continue
+			}
+			images = append(images, &target.TargetImage{RegistryImage: &libk8s.RegistryImage{ImageID: imageId}, Platform: platform, Namespace: c.Namespace})
 		} else {
 			logrus.Warnf("ConfigMap %s/%s has no image-id annotation.", c.Namespace, c.Name)
 		}
@@ -79,7 +86,8 @@ func (g *ConfigMapTarget) Remove(ctx context.Context, allImages []*target.Target
 	for _, i := range allImages {
 		for _, cm := range configMaps {
 			if cm.Namespace == i.Namespace {
-				if imageId, ok := cm.Annotations[fmt.Sprintf(kubernetes.AnnotationTemplate, "image-id")]; ok && imageId == i.ImageID {
+				if imageId, ok := cm.Annotations[fmt.Sprintf(kubernetes.AnnotationTemplate, "image-id")]; ok && imageId == i.ImageID &&
+					i.Platform != "" && cm.Annotations[fmt.Sprintf(kubernetes.AnnotationTemplate, "platform")] == i.Platform {
 					err = g.k8s.DeleteConfigMap(cm)
 					if err != nil {
 						logrus.WithError(err).Errorf("Could not delete configmap from imageID %s.", i.ImageID)

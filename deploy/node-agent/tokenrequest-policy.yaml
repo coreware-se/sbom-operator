@@ -1,0 +1,54 @@
+# Optional example for the dedicated security/sbom-node-agent service account.
+# Apply only with the separately reviewed agent RBAC and workload admission.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sbom-node-agent-tokenrequest.security.example
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  matchConditions:
+    - name: agent-or-evidence-audience
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:security:sbom-node-agent' ||
+        (request.namespace == 'security' &&
+         request.name == 'sbom-node-agent' &&
+         has(object.spec.audiences) &&
+         object.spec.audiences.exists(a, a.startsWith('sbom-operator.node-evidence/v1/sha256:')))
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:security:sbom-node-agent' &&
+        request.namespace == 'security' &&
+        request.name == 'sbom-node-agent' &&
+        has(object.spec.boundObjectRef) &&
+        object.spec.boundObjectRef.apiVersion == 'v1' &&
+        object.spec.boundObjectRef.kind == 'Pod' &&
+        has(request.userInfo.extra) &&
+        'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        size(request.userInfo.extra['authentication.kubernetes.io/pod-name']) == 1 &&
+        size(request.userInfo.extra['authentication.kubernetes.io/pod-uid']) == 1 &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-name'][0] != '' &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'][0] != '' &&
+        object.spec.boundObjectRef.name == request.userInfo.extra['authentication.kubernetes.io/pod-name'][0] &&
+        object.spec.boundObjectRef.uid == request.userInfo.extra['authentication.kubernetes.io/pod-uid'][0]
+      message: "agent tokens must be bound to the authenticated requesting pod"
+    - expression: >-
+        size(object.spec.audiences) == 1 &&
+        object.spec.audiences[0].matches('^sbom-operator[.]node-evidence/v1/sha256:[0-9a-f]{64}$') &&
+        has(object.spec.expirationSeconds) &&
+        object.spec.expirationSeconds == 600
+      message: "agent tokens require one certificate-key audience and a requested lifetime of 600 seconds"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sbom-node-agent-tokenrequest.security.example
+spec:
+  policyName: sbom-node-agent-tokenrequest.security.example
+  validationActions: ["Deny"]

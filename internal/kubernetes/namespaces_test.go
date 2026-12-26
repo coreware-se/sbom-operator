@@ -270,7 +270,7 @@ func TestStartPodInformersWatchesOnlyConfiguredNamespaces(t *testing.T) {
 	for _, item := range items {
 		p, ok := item.(*corev1.Pod)
 		require.True(t, ok)
-		assert.Empty(t, p.Spec.NodeName, "the transform must be applied")
+		assert.Equal(t, "node-1", p.Spec.NodeName, "the transform must preserve the pod's node")
 		assert.NotEmpty(t, p.Name)
 	}
 

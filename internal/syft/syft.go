@@ -3,10 +3,8 @@ package syft
 import (
 	"context"
 	"crypto"
+	"encoding/json"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 
@@ -31,6 +29,8 @@ import (
 	"github.com/ckotzbauer/sbom-operator/internal"
 	"github.com/ckotzbauer/sbom-operator/internal/kubernetes"
 	internaloci "github.com/ckotzbauer/sbom-operator/internal/oci"
+	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/sirupsen/logrus"
 )
@@ -70,6 +70,38 @@ func (s *Syft) MediaType() types.MediaType {
 }
 
 func (s *Syft) ExecuteSyft(img *oci.RegistryImage, catalogers []string) (string, error) {
+	return s.ExecuteSyftForPlatform(img, nil, catalogers)
+}
+
+func (s *Syft) ExecuteSyftForPlatform(img *oci.RegistryImage, platform *image.Platform, catalogers []string) (string, error) {
+	return s.ExecuteSyftForPlatformWithConfig(img, platform, "", catalogers)
+}
+
+func (s *Syft) VerifyImageForPlatform(img *oci.RegistryImage, platform *image.Platform, configDigest string) error {
+	proxied := *img
+	if err := kubernetes.ApplyProxyRegistry(&proxied, true, s.proxyRegistryMap); err != nil {
+		return err
+	}
+	opts := image.RegistryOptions{InsecureUseHTTP: internal.OperatorConfig.InsecureHttpRegistry, Credentials: internaloci.ResolveCredentials(&proxied, s.proxyRegistryMap)}
+	_, err := platformManifestDigestForConfig(context.Background(), proxied.ImageID, &opts, platform, configDigest)
+	return err
+}
+
+// ResolveRunningPlatform identifies the manifest platform selected by the runtime.
+func (s *Syft) ResolveRunningPlatform(img *oci.RegistryImage, node *image.Platform, configDigest string) (*image.Platform, error) {
+	proxied := *img
+	if err := kubernetes.ApplyProxyRegistry(&proxied, true, s.proxyRegistryMap); err != nil {
+		return nil, err
+	}
+	opts := image.RegistryOptions{InsecureUseHTTP: internal.OperatorConfig.InsecureHttpRegistry, Credentials: internaloci.ResolveCredentials(&proxied, s.proxyRegistryMap)}
+	resolved, err := resolveRuntimeManifest(context.Background(), proxied.ImageID, &opts, node, configDigest)
+	if err != nil {
+		return nil, err
+	}
+	return resolved.platform, nil
+}
+
+func (s *Syft) ExecuteSyftForPlatformWithConfig(img *oci.RegistryImage, platform *image.Platform, configDigest string, catalogers []string) (string, error) {
 	logrus.Infof("Processing image %s", img.ImageID)
 
 	oriImage := img.Image
@@ -80,7 +112,39 @@ func (s *Syft) ExecuteSyft(img *oci.RegistryImage, catalogers []string) (string,
 		return "", err
 	}
 	opts := image.RegistryOptions{InsecureUseHTTP: internal.OperatorConfig.InsecureHttpRegistry, Credentials: internaloci.ResolveCredentials(img, s.proxyRegistryMap)}
-	src, err := getSource(context.Background(), &opts, img.ImageID)
+	var expectedDigest string
+	sourceImageID := img.ImageID
+	sourcePlatform := platform
+	if platform != nil {
+		if configDigest != "" {
+			var resolved *runtimeManifest
+			resolved, err = resolveRuntimeManifest(context.Background(), img.ImageID, &opts, platform, configDigest)
+			if err == nil && (resolved.platform.OS != platform.OS || resolved.platform.Architecture != platform.Architecture ||
+				(platform.Variant != "" && resolved.platform.Variant != platform.Variant)) {
+				err = fmt.Errorf("resolved image platform %s differs from expected %s", resolved.platform, platform)
+			}
+			if err == nil {
+				expectedDigest = resolved.digest
+				sourcePlatform = &image.Platform{OS: platform.OS, Architecture: platform.Architecture}
+				var ref name.Reference
+				if opts.InsecureUseHTTP {
+					ref, err = name.ParseReference(img.ImageID, name.Insecure)
+				} else {
+					ref, err = name.ParseReference(img.ImageID)
+				}
+				if err == nil {
+					sourceImageID = ref.Context().Name() + "@" + expectedDigest
+				}
+			}
+		} else {
+			expectedDigest, err = platformManifestDigestForConfig(context.Background(), img.ImageID, &opts, platform, "")
+		}
+		if err != nil {
+			img.Image, img.ImageID = oriImage, oriImageID
+			return "", err
+		}
+	}
+	src, err := getSourceForPlatform(context.Background(), &opts, sourceImageID, sourcePlatform)
 	// revert image info to the original value - we want to register with original names
 	img.Image = oriImage
 	img.ImageID = oriImageID
@@ -96,12 +160,26 @@ func (s *Syft) ExecuteSyft(img *oci.RegistryImage, catalogers []string) (string,
 				logrus.WithError(err).Infof("unable to close source")
 			}
 		}
-		// Wipe only after src.Close(): stereoscope's own temp-dir cleanup must
-		// run first, otherwise it operates on already-deleted paths (#908).
-		if err := removeTempContents(); err != nil {
-			logrus.WithError(err).Warn("Could not cleanup tmp directory")
-		}
 	}()
+
+	if platform != nil {
+		metadata, ok := src.Describe().Metadata.(source.ImageMetadata)
+		if !ok {
+			return "", fmt.Errorf("cannot verify platform of image %s: image metadata is unavailable", img.ImageID)
+		}
+		var config v1.ConfigFile
+		if err := json.Unmarshal(metadata.RawConfig, &config); err != nil {
+			return "", fmt.Errorf("cannot verify image config for %s: %w", img.ImageID, err)
+		}
+		actual := &image.Platform{OS: config.OS, Architecture: config.Architecture, Variant: config.Variant}
+		if actual.OS != platform.OS || actual.Architecture != platform.Architecture ||
+			(platform.Variant != "" && actual.Variant != "" && actual.Variant != platform.Variant) {
+			return "", fmt.Errorf("image %s has platform %s, expected %s", img.ImageID, actual, platform)
+		}
+		if metadata.ManifestDigest != expectedDigest {
+			return "", fmt.Errorf("image %s resolved to manifest %s, expected %s", img.ImageID, metadata.ManifestDigest, expectedDigest)
+		}
+	}
 
 	cfg := syft.DefaultCreateSBOMConfig().
 		WithParallelism(5).
@@ -170,9 +248,16 @@ func stripCPEs(document *sbom.SBOM) {
 }
 
 func getSource(ctx context.Context, registryOptions *image.RegistryOptions, userInput string) (source.Source, error) {
+	return getSourceForPlatform(ctx, registryOptions, userInput, nil)
+}
+
+func getSourceForPlatform(ctx context.Context, registryOptions *image.RegistryOptions, userInput string, platform *image.Platform) (source.Source, error) {
 	cfg := syft.DefaultGetSourceConfig().
 		WithSources("registry").
 		WithRegistryOptions(registryOptions)
+	if platform != nil {
+		cfg = cfg.WithPlatform(platform)
+	}
 
 	var err error
 	src, err := syft.GetSource(ctx, userInput, cfg)
@@ -236,32 +321,6 @@ func getSyftVersion() string {
 	}
 
 	return ""
-}
-
-func removeTempContents() error {
-	dir := "/tmp"
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer closeOrLog(d)
-	names, err := d.Readdirnames(-1)
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		err = os.RemoveAll(filepath.Join(dir, name))
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func closeOrLog(c io.Closer) {
-	if err := c.Close(); err != nil {
-		logrus.WithError(err).Warnf("Could not close file")
-	}
 }
 
 // BuildCatalogerSelection translates the configured cataloger expressions into Syft's SelectionRequest.

@@ -60,6 +60,17 @@ type Config struct {
 	AnonymousRegistries              []string `yaml:"anonymousRegistries" env:"SBOM_ANONYMOUS_REGISTRIES" flag:"anonymous-registries"`
 	RetryInterval                    string   `yaml:"retryInterval" env:"SBOM_RETRY_INTERVAL" flag:"retry-interval"`
 	ReconcileInterval                string   `yaml:"reconcileInterval" env:"SBOM_RECONCILE_INTERVAL" flag:"reconcile-interval"`
+	NodeEvidenceSSHUser              string   `yaml:"nodeEvidenceSshUser" env:"SBOM_NODE_EVIDENCE_SSH_USER" flag:"node-evidence-ssh-user"`
+	NodeEvidenceSSHKeyFile           string   `yaml:"nodeEvidenceSshKeyFile" env:"SBOM_NODE_EVIDENCE_SSH_KEY_FILE" flag:"node-evidence-ssh-key-file"`
+	NodeEvidenceSSHKnownHostsFile    string   `yaml:"nodeEvidenceSshKnownHostsFile" env:"SBOM_NODE_EVIDENCE_SSH_KNOWN_HOSTS_FILE" flag:"node-evidence-ssh-known-hosts-file"`
+	NodeEvidenceSSHHosts             []string `yaml:"nodeEvidenceSshHosts" env:"SBOM_NODE_EVIDENCE_SSH_HOSTS" flag:"node-evidence-ssh-hosts"`
+	NodeEvidenceAgentCertFile        string   `yaml:"nodeEvidenceAgentCertFile" env:"SBOM_NODE_EVIDENCE_AGENT_CERT_FILE" flag:"node-evidence-agent-cert-file"`
+	NodeEvidenceAgentKeyFile         string   `yaml:"nodeEvidenceAgentKeyFile" env:"SBOM_NODE_EVIDENCE_AGENT_KEY_FILE" flag:"node-evidence-agent-key-file"`
+	NodeEvidenceAgentCAFile          string   `yaml:"nodeEvidenceAgentCaFile" env:"SBOM_NODE_EVIDENCE_AGENT_CA_FILE" flag:"node-evidence-agent-ca-file"`
+	NodeEvidenceAgentNamespace       string   `yaml:"nodeEvidenceAgentNamespace" env:"SBOM_NODE_EVIDENCE_AGENT_NAMESPACE" flag:"node-evidence-agent-namespace"`
+	NodeEvidenceAgentServiceAccount  string   `yaml:"nodeEvidenceAgentServiceAccount" env:"SBOM_NODE_EVIDENCE_AGENT_SERVICE_ACCOUNT" flag:"node-evidence-agent-service-account"`
+	NodeEvidenceAgentDaemonSet       string   `yaml:"nodeEvidenceAgentDaemonSet" env:"SBOM_NODE_EVIDENCE_AGENT_DAEMONSET" flag:"node-evidence-agent-daemonset"`
+	NodeEvidenceAgentClusterDomain   string   `yaml:"nodeEvidenceAgentClusterDomain" env:"SBOM_NODE_EVIDENCE_AGENT_CLUSTER_DOMAIN" flag:"node-evidence-agent-cluster-domain"`
 }
 
 var (
@@ -106,6 +117,17 @@ var (
 	ConfigKeyAnonymousRegistries                             = "anonymous-registries"
 	ConfigKeyRetryInterval                                   = "retry-interval"
 	ConfigKeyReconcileInterval                               = "reconcile-interval"
+	ConfigKeyNodeEvidenceSSHUser                             = "node-evidence-ssh-user"
+	ConfigKeyNodeEvidenceSSHKeyFile                          = "node-evidence-ssh-key-file"
+	ConfigKeyNodeEvidenceSSHKnownHostsFile                   = "node-evidence-ssh-known-hosts-file"
+	ConfigKeyNodeEvidenceSSHHosts                            = "node-evidence-ssh-hosts"
+	ConfigKeyNodeEvidenceAgentCertFile                       = "node-evidence-agent-cert-file"
+	ConfigKeyNodeEvidenceAgentKeyFile                        = "node-evidence-agent-key-file"
+	ConfigKeyNodeEvidenceAgentCAFile                         = "node-evidence-agent-ca-file"
+	ConfigKeyNodeEvidenceAgentNamespace                      = "node-evidence-agent-namespace"
+	ConfigKeyNodeEvidenceAgentServiceAccount                 = "node-evidence-agent-service-account"
+	ConfigKeyNodeEvidenceAgentDaemonSet                      = "node-evidence-agent-daemonset"
+	ConfigKeyNodeEvidenceAgentClusterDomain                  = "node-evidence-agent-cluster-domain"
 	/* #nosec */
 	ConfigKeyJobImagePullSecret = "job-image-pull-secret"
 	ConfigKeyJobTimeout         = "job-timeout"

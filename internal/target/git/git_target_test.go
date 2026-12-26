@@ -1,15 +1,50 @@
 package git
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	liboci "github.com/ckotzbauer/libk8soci/pkg/oci"
+	"github.com/ckotzbauer/sbom-operator/internal/target"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testData struct {
 	input    string
 	expected string
 	g        *GitTarget
+}
+
+func TestPlatformPathsKeepImageVariantsSeparate(t *testing.T) {
+	dir := t.TempDir()
+	g := NewGitTarget(dir, "", "", "", "", "", "", "", "", "", "", "", "json")
+	id := "registry.example/app@sha256:abc123"
+	for _, platform := range []string{"linux/amd64", "linux/arm64"} {
+		p, err := g.imagePlatformFilePath(id, platform)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0750))
+		require.NoError(t, os.WriteFile(p, []byte(platform), 0600))
+	}
+	legacy := g.ImageIDToFilePath(id)
+	require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0750))
+	require.NoError(t, os.WriteFile(legacy, []byte("legacy"), 0600))
+
+	images, err := g.LoadImages(context.Background())
+	require.NoError(t, err)
+	require.Len(t, images, 2)
+	assert.ElementsMatch(t, []string{"linux/amd64", "linux/arm64"}, []string{images[0].Platform, images[1].Platform})
+	assert.Equal(t, id, images[0].ImageID)
+	assert.Equal(t, id, images[1].ImageID)
+
+	files, err := g.mapToFiles([]*target.TargetImage{{RegistryImage: &liboci.RegistryImage{ImageID: id}, Platform: "linux/arm64"}})
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	assert.Contains(t, files[0], filepath.Join("_platform", "linux", "arm64"))
+	_, err = g.mapToFiles([]*target.TargetImage{{RegistryImage: &liboci.RegistryImage{ImageID: id}}})
+	assert.Error(t, err)
 }
 
 func TestImageIDToFilePath(t *testing.T) {

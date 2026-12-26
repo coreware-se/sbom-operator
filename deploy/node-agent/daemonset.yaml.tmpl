@@ -1,0 +1,136 @@
+# DESIGN TEMPLATE ONLY: unresolved placeholders make this invalid for deployment.
+# Do not apply until signer, admission, RBAC, network and socket access are reviewed.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sbom-node-agent
+  namespace: "@@AGENT_NAMESPACE@@"
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sbom-node-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sbom-node-agent
+    spec:
+      serviceAccountName: sbom-node-agent
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: dedicated
+          operator: Equal
+          value: media
+          effect: NoSchedule
+        - key: dedicated
+          operator: Equal
+          value: arc-runner
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "@@AGENT_IMAGE_INDEX_DIGEST@@"
+          args:
+            - --containerd-socket=/run/node-agent/containerd.sock
+            - --listen=:9443
+            - --tls-cert=/var/run/node-agent/tls/bundle.pem
+            - --tls-key=/var/run/node-agent/tls/bundle.pem
+            - --client-ca=/var/run/node-agent/client-ca/ca.crt
+            - --client-uri=@@OPERATOR_CLIENT_URI@@
+            - --identity-namespace=$(POD_NAMESPACE)
+            - --identity-service-account=sbom-node-agent
+            - --identity-pod=$(POD_NAME)
+            - --identity-pod-uid=$(POD_UID)
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          ports:
+            - name: https
+              containerPort: 9443
+          readinessProbe:
+            tcpSocket:
+              port: https
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: containerd
+              mountPath: /run/node-agent/containerd.sock
+              readOnly: true
+            - name: identity
+              mountPath: /var/run/node-agent/tls
+              readOnly: true
+            - name: client-ca
+              mountPath: /var/run/node-agent/client-ca
+              readOnly: true
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: containerd
+          hostPath:
+            path: "@@CONTAINERD_SOCKET_PATH@@"
+            type: Socket
+        - name: identity
+          projected:
+            defaultMode: 0440
+            sources:
+              - podCertificate:
+                  signerName: "@@POD_CERT_SIGNER@@"
+                  keyType: ECDSAP256
+                  credentialBundlePath: bundle.pem
+                  userAnnotations:
+                    "@@POD_CERT_SIGNER@@-san": "${pod.name}.${pod.namespace}.pod.${cluster.fqdn}"
+                    "@@POD_CERT_SIGNER@@-eku": "server"
+        - name: client-ca
+          configMap:
+            name: "@@OPERATOR_CLIENT_CA_CONFIGMAP@@"
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: kube-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

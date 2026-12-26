@@ -1,0 +1,33 @@
+# Optional example. Do not grant this permission before enforcing and testing
+# tokenrequest-policy.yaml and the required workload and signer restrictions.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sbom-node-agent
+  namespace: security
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sbom-node-agent-tokenrequest
+  namespace: security
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["sbom-node-agent"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sbom-node-agent-tokenrequest
+  namespace: security
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sbom-node-agent-tokenrequest
+subjects:
+  - kind: ServiceAccount
+    name: sbom-node-agent
+    namespace: security

@@ -21,11 +21,10 @@ type CronService struct {
 	running   bool
 }
 
-func Start(cronTime string, appVersion string, resolvedFormat *syft.FormatVersion) {
+func Start(cronTime string, appVersion string, resolvedFormat *syft.FormatVersion, k8s *kubernetes.KubeClient) {
 	cr := libstandard.Unescape(cronTime)
 	logrus.Debugf("Cron set to: %v", cr)
 
-	k8s := kubernetes.NewClient(internal.OperatorConfig.IgnoreAnnotations, internal.OperatorConfig.FallbackPullSecret)
 	sy := syft.New(internal.OperatorConfig.Format, libstandard.ToMap(internal.OperatorConfig.RegistryProxies), appVersion, resolvedFormat, internal.OperatorConfig.StripCpes)
 	processor := processor.New(k8s, sy)
 
@@ -106,8 +105,8 @@ func (c *CronService) runBackgroundService() {
 	}
 
 	logrus.Debugf("Discovered %v namespaces", len(namespaces))
-	pods, allImages := c.processor.K8s.LoadImageInfos(namespaces, internal.OperatorConfig.PodLabelSelector)
-	c.processor.ProcessAllPods(pods, allImages)
+	pods, inventoryComplete := c.processor.K8s.LoadImageInfos(namespaces, internal.OperatorConfig.PodLabelSelector)
+	c.processor.ProcessAllPods(pods, inventoryComplete)
 
 	c.printNextExecution()
 }

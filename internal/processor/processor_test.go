@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
 	libk8s "github.com/ckotzbauer/libk8soci/pkg/kubernetes"
 	liboci "github.com/ckotzbauer/libk8soci/pkg/oci"
 	"github.com/ckotzbauer/sbom-operator/internal"
@@ -30,6 +31,15 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 )
+
+func TestDeletedPodHandlesTombstones(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "example"}}
+	got, ok := deletedPod(cache.DeletedFinalStateUnknown{Obj: pod})
+	require.True(t, ok)
+	assert.Same(t, pod, got)
+	_, ok = deletedPod(cache.DeletedFinalStateUnknown{Obj: "invalid"})
+	assert.False(t, ok)
+}
 
 func TestInitTargets(t *testing.T) {
 	internal.OperatorConfig = &internal.Config{
@@ -107,8 +117,9 @@ type mockTarget struct {
 	removeCalled  bool
 
 	// failImage makes ProcessSbom fail for the given ImageID
-	failImage       string
-	processedImages []string
+	failImage          string
+	processedImages    []string
+	processedPlatforms []string
 
 	// rejectMediaType makes ProcessSbom return target.ErrUnsupportedSbom for that media type
 	rejectMediaType types.MediaType
@@ -121,6 +132,7 @@ func (m *mockTarget) ValidateConfig() error {
 }
 func (m *mockTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext) error {
 	m.processedImages = append(m.processedImages, tctx.Image.ImageID)
+	m.processedPlatforms = append(m.processedPlatforms, tctx.Platform)
 	m.received = append(m.received, tctx.Attestation)
 	if m.rejectMediaType != "" && tctx.Attestation.MediaType == m.rejectMediaType {
 		return fmt.Errorf("%w: %s", target.ErrUnsupportedSbom, m.rejectMediaType)
@@ -380,17 +392,18 @@ func TestScanPodAnnotatesOnlySuccessfulContainersAndRetries(t *testing.T) {
 	mt := &mockTarget{failImage: "img-bad"}
 	p := &Processor{
 		K8s:     kc,
+		sy:      &fakeScanner{},
 		Targets: []target.Target{mt},
 		imageMap: map[string]*cachedImage{
-			"img-good": {attestations: []*internaloci.AttestationSbom{{Scope: internaloci.ScopeAll, Sbom: "{}"}}, namespaces: map[string]struct{}{}},
-			"img-bad":  {attestations: []*internaloci.AttestationSbom{{Scope: internaloci.ScopeAll, Sbom: "{}"}}, namespaces: map[string]struct{}{}},
+			testPlatformImageKey("img-good"): {attestations: []*internaloci.AttestationSbom{{Scope: internaloci.ScopeAll, Sbom: "{}"}}, namespaces: map[string]struct{}{}},
+			testPlatformImageKey("img-bad"):  {attestations: []*internaloci.AttestationSbom{{Scope: internaloci.ScopeAll, Sbom: "{}"}}, namespaces: map[string]struct{}{}},
 		},
 	}
 
 	pod := libk8s.PodInfo{
 		PodName:      "app-pod-1",
 		PodNamespace: "prod",
-		Annotations:  map[string]string{},
+		Annotations:  map[string]string{kubernetes.PodPlatformAnnotationKey: "linux/amd64"},
 		Containers: []*libk8s.ContainerInfo{
 			{Name: "c1", Image: &liboci.RegistryImage{ImageID: "img-good"}},
 			{Name: "c2", Image: &liboci.RegistryImage{ImageID: "img-bad"}},
@@ -399,7 +412,7 @@ func TestScanPodAnnotatesOnlySuccessfulContainersAndRetries(t *testing.T) {
 
 	// First attempt: c1 succeeds, c2 fails.
 	p.scanPod(pod)
-	assert.Equal(t, "img-good", updated["app-pod-1"].Annotations["ckotzbauer.sbom-operator.io/c1"])
+	assert.Equal(t, expectedProcessedAnnotation("img-good"), updated["app-pod-1"].Annotations["ckotzbauer.sbom-operator.io/c1"])
 	if _, ok := updated["app-pod-1"].Annotations["ckotzbauer.sbom-operator.io/c2"]; ok {
 		t.Fatal("failed container c2 was annotated as processed")
 	}
@@ -520,21 +533,45 @@ func TestRunCtxReturnsProcessorContext(t *testing.T) {
 
 // podWith returns a pod whose containers c1, c2, ... run the given image IDs.
 func podWith(name, namespace string, imageIDs ...string) *corev1.Pod {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       corev1.PodSpec{NodeName: "worker"},
+	}
 	for i, id := range imageIDs {
 		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses,
-			corev1.ContainerStatus{Name: fmt.Sprintf("c%d", i+1), ImageID: id})
+			corev1.ContainerStatus{Name: fmt.Sprintf("c%d", i+1), ImageID: id, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})
 	}
 	return pod
 }
 
 // podInfo is the scanner's view of a pod from podWith, without annotations.
 func podInfo(pod *corev1.Pod) libk8s.PodInfo {
-	info := libk8s.PodInfo{PodName: pod.Name, PodNamespace: pod.Namespace, Annotations: map[string]string{}}
+	info := libk8s.PodInfo{
+		PodName:      pod.Name,
+		PodNamespace: pod.Namespace,
+		Annotations:  map[string]string{kubernetes.PodPlatformAnnotationKey: "linux/amd64"},
+	}
 	for _, cs := range pod.Status.ContainerStatuses {
 		info.Containers = append(info.Containers, &libk8s.ContainerInfo{Name: cs.Name, Image: &liboci.RegistryImage{ImageID: cs.ImageID}})
 	}
 	return info
+}
+
+func withTestPlatform(annotations map[string]string) map[string]string {
+	out := make(map[string]string, len(annotations)+1)
+	for key, value := range annotations {
+		out[key] = value
+	}
+	out[kubernetes.PodPlatformAnnotationKey] = "linux/amd64"
+	return out
+}
+
+func expectedProcessedAnnotation(imageID string) string {
+	return imageID + "#linux/amd64#config="
+}
+
+func testPlatformImageKey(imageID string) string {
+	return platformImageKey(imageID, "linux/amd64")
 }
 
 // fakeKubeClient serves GET and PUT for the given pods. The returned map holds
@@ -547,6 +584,20 @@ func fakeKubeClient(t *testing.T, pods ...*corev1.Pod) (*kubernetes.KubeClient, 
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/nodes/worker" || r.URL.Path == "/api/v1/nodes/worker-arm" {
+			architecture := "amd64"
+			if r.URL.Path == "/api/v1/nodes/worker-arm" {
+				architecture = "arm64"
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "worker"},
+				Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{
+					OperatingSystem: "linux", Architecture: architecture,
+					ContainerRuntimeVersion: "containerd://2.3.4-k3s1", KubeletVersion: "v1.37.1+k3s1",
+				}},
+			})
+			return
+		}
 		for _, p := range pods {
 			if !strings.HasSuffix(r.URL.Path, "/namespaces/"+p.Namespace+"/pods/"+p.Name) {
 				continue
@@ -575,11 +626,14 @@ func fakeKubeClient(t *testing.T, pods ...*corev1.Pod) (*kubernetes.KubeClient, 
 }
 
 type fakeScanner struct {
-	sbom       string
-	err        error
-	calls      int
-	catalogers []string
-	mediaType  types.MediaType
+	sbom             string
+	err              error
+	verifyErr        error
+	platformByConfig map[string]string
+	calls            int
+	catalogers       []string
+	platforms        []string
+	mediaType        types.MediaType
 }
 
 func (f *fakeScanner) MediaType() types.MediaType {
@@ -594,9 +648,27 @@ func (f *fakeScanner) ConvertSbom(rawSbom string, targetMediaType types.MediaTyp
 }
 
 func (f *fakeScanner) ExecuteSyft(img *liboci.RegistryImage, catalogers []string) (string, error) {
+	return f.ExecuteSyftForPlatform(img, nil, catalogers)
+}
+
+func (f *fakeScanner) ExecuteSyftForPlatform(img *liboci.RegistryImage, platform *stereoscopeimage.Platform, catalogers []string) (string, error) {
 	f.calls++
 	f.catalogers = catalogers
+	if platform != nil {
+		f.platforms = append(f.platforms, platform.String())
+	}
 	return f.sbom, f.err
+}
+
+func (f *fakeScanner) ExecuteSyftForPlatformWithConfig(img *liboci.RegistryImage, platform *stereoscopeimage.Platform, _ string, catalogers []string) (string, error) {
+	return f.ExecuteSyftForPlatform(img, platform, catalogers)
+}
+
+func (f *fakeScanner) ResolveRunningPlatform(_ *liboci.RegistryImage, platform *stereoscopeimage.Platform, config string) (*stereoscopeimage.Platform, error) {
+	if resolved, ok := f.platformByConfig[config]; ok {
+		return stereoscopeimage.NewPlatform(resolved)
+	}
+	return platform, f.verifyErr
 }
 
 var (
@@ -616,7 +688,7 @@ func fallbackProcessor(kc *kubernetes.KubeClient, sc *fakeScanner, atts ...*inte
 		sy:      sc,
 		Targets: []target.Target{dt, cm},
 		imageMap: map[string]*cachedImage{
-			"img": {attestations: atts, namespaces: map[string]struct{}{"other": {}}},
+			testPlatformImageKey("img"): {attestations: atts, namespaces: map[string]struct{}{"other": {}}},
 		},
 	}
 	return p, dt, cm
@@ -645,9 +717,9 @@ func TestScanPodFallsBackToSyftOnlyForRejectingTarget(t *testing.T) {
 	assert.Equal(t, types.MediaType(internaloci.CycloneDXJSONMediaType), dt.received[1].MediaType)
 	assert.Equal(t, internaloci.ScopeAll, dt.received[1].Scope)
 	assert.Equal(t, []string{"{spdx}"}, sbomsOf(cm.received))
-	assert.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
-	require.NotNil(t, p.imageMap["img"].fallback)
-	assert.Equal(t, "{syft}", p.imageMap["img"].fallback.Sbom)
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
+	require.NotNil(t, p.imageMap[testPlatformImageKey("img")].fallback)
+	assert.Equal(t, "{syft}", p.imageMap[testPlatformImageKey("img")].fallback.Sbom)
 }
 
 func TestScanPodReusesFallbackInOtherNamespace(t *testing.T) {
@@ -663,7 +735,7 @@ func TestScanPodReusesFallbackInOtherNamespace(t *testing.T) {
 	assert.Equal(t, 1, sc.calls)
 	assert.Equal(t, []string{"{spdx}", "{syft}", "{spdx}", "{syft}"}, sbomsOf(dt.received))
 	assert.Equal(t, []string{"{spdx}", "{spdx}"}, sbomsOf(cm.received))
-	assert.Equal(t, "img", updated["pod-b"].Annotations[annotationC1])
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-b"].Annotations[annotationC1])
 }
 
 func TestScanPodFallbackScanFailureIsRetried(t *testing.T) {
@@ -675,7 +747,7 @@ func TestScanPodFallbackScanFailureIsRetried(t *testing.T) {
 	p.scanPod(podInfo(pod))
 	_, annotated := updated["pod-a"].Annotations[annotationC1]
 	assert.False(t, annotated, "pod annotated although the fallback scan failed")
-	_, processed := p.imageMap["img"].namespaces["prod"]
+	_, processed := p.imageMap[testPlatformImageKey("img")].namespaces["prod"]
 	assert.False(t, processed, "namespace cached as processed although the fallback scan failed")
 
 	p.scanPod(podInfo(pod))
@@ -706,7 +778,7 @@ func TestScanPodFallbackSentOnceForTwoRejectedSboms(t *testing.T) {
 
 	assert.Equal(t, 1, sc.calls)
 	assert.Equal(t, []string{"{spdx}", "{spdx2}", "{syft}"}, sbomsOf(dt.received))
-	assert.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
 }
 
 func TestScanPodNoFallbackWhenAWholeImageSbomWasAccepted(t *testing.T) {
@@ -719,7 +791,7 @@ func TestScanPodNoFallbackWhenAWholeImageSbomWasAccepted(t *testing.T) {
 
 	assert.Equal(t, 0, sc.calls)
 	assert.Equal(t, []string{"{cdx}", "{spdx}"}, sbomsOf(dt.received))
-	assert.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
 }
 
 func TestScanPodScopedRejectDoesNotFallBack(t *testing.T) {
@@ -733,7 +805,7 @@ func TestScanPodScopedRejectDoesNotFallBack(t *testing.T) {
 
 	assert.Equal(t, 0, sc.calls)
 	assert.Equal(t, []string{"{cdx}", "{app}"}, sbomsOf(dt.received))
-	assert.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
 }
 
 // A retry after a failed upload reuses the cached fallback instead of scanning again.
@@ -749,9 +821,9 @@ func TestScanPodFallbackReusedAfterUploadFailure(t *testing.T) {
 
 	assert.Equal(t, 1, sc.calls)
 	assert.Equal(t, []string{"{spdx}", "{syft}", "{spdx}", "{syft}"}, sbomsOf(dt.received))
-	require.NotNil(t, p.imageMap["img"].fallback)
-	assert.Equal(t, "{syft}", p.imageMap["img"].fallback.Sbom)
-	assert.NotContains(t, p.imageMap["img"].namespaces, "prod")
+	require.NotNil(t, p.imageMap[testPlatformImageKey("img")].fallback)
+	assert.Equal(t, "{syft}", p.imageMap[testPlatformImageKey("img")].fallback.Sbom)
+	assert.NotContains(t, p.imageMap[testPlatformImageKey("img")].namespaces, "prod")
 }
 
 func TestScanPodSyftResultReusedAfterUploadFailure(t *testing.T) {
@@ -783,9 +855,9 @@ func TestScanPodPendingScanReusedInOtherNamespace(t *testing.T) {
 	p.scanPod(podInfo(podB))
 
 	assert.Equal(t, 1, sc.calls)
-	assert.Contains(t, p.imageMap["img"].namespaces, "staging")
-	assert.NotContains(t, p.imageMap["img"].namespaces, "prod")
-	assert.Equal(t, "img", updated["pod-b"].Annotations[annotationC1])
+	assert.Contains(t, p.imageMap[testPlatformImageKey("img")].namespaces, "staging")
+	assert.NotContains(t, p.imageMap[testPlatformImageKey("img")].namespaces, "prod")
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-b"].Annotations[annotationC1])
 	_, annotated := updated["pod-a"].Annotations[annotationC1]
 	assert.False(t, annotated)
 }
@@ -795,14 +867,36 @@ func TestImageRemovedFreesPendingEntry(t *testing.T) {
 	kc, _ := fakeKubeClient(t, pod)
 	sc := &fakeScanner{sbom: "{syft}"}
 	p, _, cm := fallbackProcessor(kc, sc)
-	p.imageMap = map[string]*cachedImage{}
+	p.imageMap = map[string]*cachedImage{
+		platformImageKey("img", "linux/amd64"): {namespaces: map[string]struct{}{"prod": {}}},
+		platformImageKey("img", "linux/arm64"): {namespaces: map[string]struct{}{"prod": {}}},
+	}
 	cm.failImage = "img"
 
-	p.scanPod(podInfo(pod))
-	require.Contains(t, p.imageMap, "img")
-	p.imageRemoved("img", "prod")
+	p.imageRemovedForPlatform("img", "linux/amd64", "prod")
 
-	assert.NotContains(t, p.imageMap, "img")
+	assert.NotContains(t, p.imageMap, platformImageKey("img", "linux/amd64"))
+	assert.Contains(t, p.imageMap, platformImageKey("img", "linux/arm64"), "removing the last AMD64 pod must not remove the ARM64 cache")
+}
+
+func TestHandleOrphanImagesDeduplicatesPerPlatform(t *testing.T) {
+	origConfig := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = origConfig })
+	internal.OperatorConfig = &internal.Config{DeleteOrphanImages: true}
+
+	tgt := &mockTarget{}
+	p := &Processor{Targets: []target.Target{tgt}}
+	p.handleOrphanImages(tgt, []*target.TargetImage{
+		{RegistryImage: &liboci.RegistryImage{ImageID: "index@sha256:index"}, Platform: "linux/amd64", Namespace: "prod"},
+		{RegistryImage: &liboci.RegistryImage{ImageID: "index@sha256:index"}, Platform: "linux/arm64", Namespace: "staging"},
+	})
+
+	require.Len(t, tgt.removedImages, 2)
+	platforms := map[string]bool{}
+	for _, img := range tgt.removedImages {
+		platforms[img.Platform] = true
+	}
+	assert.Equal(t, map[string]bool{"linux/amd64": true, "linux/arm64": true}, platforms)
 }
 
 // Scope rules are matched as for a regular scan: the rejected whole-image SBOM
@@ -890,7 +984,7 @@ func TestScanPodFallbackSharedByTwoRejectingTargets(t *testing.T) {
 	assert.Equal(t, []string{"{spdx}", "{syft}"}, sbomsOf(dt1.received))
 	assert.Equal(t, []string{"{spdx}", "{syft}"}, sbomsOf(dt2.received))
 	assert.Equal(t, []string{"{spdx}"}, sbomsOf(cm.received))
-	assert.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
+	assert.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
 }
 
 // fallbackLogs returns the log entries a scanPod run wrote, at all levels.
@@ -968,10 +1062,10 @@ func TestScanPodInternal_ForceRescanHealsAnnotatedPodDrift(t *testing.T) {
 	require.NotEmpty(t, updatedPod.Annotations)
 
 	annotatedInfo := podInfo(pod)
-	annotatedInfo.Annotations = updatedPod.Annotations
+	annotatedInfo.Annotations = withTestPlatform(updatedPod.Annotations)
 	require.True(t, kc.HasAnnotation(annotatedInfo.Annotations, annotatedInfo.Containers[0]))
 
-	p.imageScanned("app", imageID, []*internaloci.AttestationSbom{cdxSbom})
+	p.imageScannedForPlatform("app", imageID, "linux/amd64", []*internaloci.AttestationSbom{cdxSbom})
 
 	// Normal scan skips annotated/cached pod
 	p.scanPodInternal(annotatedInfo, false)
@@ -996,10 +1090,10 @@ func TestScanPodInternal_ForceRescanReusesCachedFallback(t *testing.T) {
 	// Initial scan generates and caches the Syft fallback for dt and annotates the pod
 	p.scanPod(podInfo(pod))
 	require.Equal(t, 1, sc.calls)
-	require.Equal(t, "img", updated["pod-a"].Annotations[annotationC1])
+	require.Equal(t, expectedProcessedAnnotation("img"), updated["pod-a"].Annotations[annotationC1])
 
 	annotatedInfo := podInfo(pod)
-	annotatedInfo.Annotations = updated["pod-a"].Annotations
+	annotatedInfo.Annotations = withTestPlatform(updated["pod-a"].Annotations)
 	dt.received = nil
 	cm.received = nil
 
@@ -1029,6 +1123,10 @@ func (m *reconcileMockTarget) LoadImages(ctx context.Context) ([]*target.TargetI
 	return out, nil
 }
 
+func (m *reconcileMockTarget) IsNamespaceAware() bool {
+	return m.namespaceAware
+}
+
 func (m *reconcileMockTarget) ProcessSbom(ctx context.Context, tctx *target.TargetContext) error {
 	if err := m.mockTarget.ProcessSbom(ctx, tctx); err != nil {
 		return err
@@ -1040,6 +1138,7 @@ func (m *reconcileMockTarget) ProcessSbom(ctx context.Context, tctx *target.Targ
 	}
 	m.loadImages = append(m.loadImages, &target.TargetImage{
 		RegistryImage: &liboci.RegistryImage{ImageID: tctx.Image.ImageID},
+		Platform:      tctx.Platform,
 		Namespace:     ns,
 	})
 	return nil
@@ -1080,9 +1179,9 @@ func TestReconcilePods_HealsAnnotatedPodDriftAndRemovesOrphans(t *testing.T) {
 	// Mark pod as already annotated and cached (simulating prior successful scan)
 	kc.UpdatePodAnnotation(podInfo(pod), []string{"c1"})
 	annotated := podInfo(pod)
-	annotated.Annotations = updated[pod.Name].Annotations
+	annotated.Annotations = withTestPlatform(updated[pod.Name].Annotations)
 	require.True(t, kc.HasAnnotation(annotated.Annotations, annotated.Containers[0]))
-	p.imageScanned("app", runningImg, []*internaloci.AttestationSbom{cdxSbom})
+	p.imageScannedForPlatform("app", runningImg, "linux/amd64", []*internaloci.AttestationSbom{cdxSbom})
 
 	p.reconcilePods([]libk8s.PodInfo{annotated})
 
@@ -1123,6 +1222,165 @@ func TestReconcilePods_HealthyClusterLoadsImagesOnce(t *testing.T) {
 	assert.Empty(t, tgt.received)
 	assert.Empty(t, tgt.removed)
 	assert.Equal(t, 0, sc.calls)
+}
+
+func TestScanPodSeparatesSameIndexByPlatform(t *testing.T) {
+	indexDigest := "registry.example.io/app/multiarch@sha256:index"
+	amdPod := podWith("amd-pod", "app", indexDigest)
+	armPod := podWith("arm-pod", "app", indexDigest)
+	kc, updated := fakeKubeClient(t, amdPod, armPod)
+	sc := &fakeScanner{sbom: "{syft}"}
+	tgt := &mockTarget{}
+	p := &Processor{K8s: kc, sy: sc, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+
+	amdInfo := podInfo(amdPod)
+	amdInfo.Annotations[kubernetes.PodPlatformAnnotationKey] = "linux/amd64"
+	armInfo := podInfo(armPod)
+	armInfo.Annotations[kubernetes.PodPlatformAnnotationKey] = "linux/arm64"
+
+	p.scanPod(amdInfo)
+	p.scanPod(armInfo)
+
+	assert.Equal(t, 2, sc.calls, "an index digest must be scanned separately for each active platform")
+	assert.Equal(t, []string{"linux/amd64", "linux/arm64"}, sc.platforms)
+	assert.Equal(t, []string{"linux/amd64", "linux/arm64"}, tgt.processedPlatforms)
+	assert.Contains(t, p.imageMap, platformImageKey(indexDigest, "linux/amd64"))
+	assert.Contains(t, p.imageMap, platformImageKey(indexDigest, "linux/arm64"))
+	assert.Equal(t, indexDigest+"#linux/amd64#config=", updated[amdPod.Name].Annotations[annotationC1])
+	assert.Equal(t, indexDigest+"#linux/arm64#config=", updated[armPod.Name].Annotations[annotationC1])
+}
+
+func TestScanPodReusesSameImageAndPlatformAcrossPods(t *testing.T) {
+	original := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = original })
+	internal.OperatorConfig = &internal.Config{}
+	const imageID = "registry.example.io/app@sha256:index"
+	first := podWith("first", "app", imageID)
+	second := podWith("second", "app", imageID)
+	kc, updated := fakeKubeClient(t, first, second)
+	sc := &fakeScanner{sbom: "{syft}"}
+	tgt := &mockTarget{}
+	p := &Processor{K8s: kc, sy: sc, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+
+	p.scanPod(podInfo(first))
+	p.scanPod(podInfo(second))
+
+	assert.Equal(t, []string{"linux/amd64"}, sc.platforms)
+	assert.Len(t, tgt.received, 1)
+	assert.Equal(t, imageID+"#linux/amd64#config=", updated[first.Name].Annotations[annotationC1])
+	assert.Equal(t, imageID+"#linux/amd64#config=", updated[second.Name].Annotations[annotationC1])
+}
+
+func TestRetryFailedPodWithIgnoredAnnotations(t *testing.T) {
+	original := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = original })
+	internal.OperatorConfig = &internal.Config{IgnoreAnnotations: true}
+	const imageID = "registry.example.io/app@sha256:index"
+	pod := podWith("retry", "app", imageID)
+	kc, _ := fakeKubeClient(t, pod)
+	sc := &fakeScanner{sbom: "{syft}"}
+	tgt := &mockTarget{failImage: imageID}
+	p := &Processor{K8s: kc, sy: sc, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+	info := podInfo(pod)
+
+	p.retryFailedPod(info)
+	require.Len(t, tgt.received, 1)
+	tgt.failImage = ""
+	p.retryFailedPod(info)
+	p.retryFailedPod(info)
+
+	assert.Len(t, tgt.received, 2, "failed uploads must retry; successful ones must not repeat")
+	assert.Equal(t, 1, sc.calls, "retries reuse the platform-specific scan")
+}
+
+func TestScanPodWithUnknownPlatformDoesNotScanOrAnnotate(t *testing.T) {
+	pod := podWith("unknown-pod", "app", "registry.example.io/app/image@sha256:index")
+	kc, updated := fakeKubeClient(t, pod)
+	sc := &fakeScanner{sbom: "{syft}"}
+	tgt := &mockTarget{}
+	p := &Processor{K8s: kc, sy: sc, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+	info := podInfo(pod)
+	info.Annotations = map[string]string{}
+
+	p.scanPod(info)
+
+	assert.Zero(t, sc.calls)
+	assert.Empty(t, tgt.received)
+	assert.Empty(t, updated[pod.Name].Annotations)
+}
+
+func TestReconcileRemovesOnlyInactivePlatformForRunningIndex(t *testing.T) {
+	origConfig := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = origConfig })
+	internal.OperatorConfig = &internal.Config{DeleteOrphanImages: true}
+
+	indexDigest := "registry.example.io/app/multiarch@sha256:index"
+	pod := podWith("amd-pod", "app", indexDigest)
+	kc, _ := fakeKubeClient(t, pod)
+	tgt := &reconcileMockTarget{
+		namespaceAware: true,
+		loadImages: []*target.TargetImage{{
+			RegistryImage: &liboci.RegistryImage{ImageID: indexDigest},
+			Platform:      "linux/arm64",
+			Namespace:     "app",
+		}},
+	}
+	p := &Processor{
+		K8s:      kc,
+		sy:       &fakeScanner{sbom: "{syft}"},
+		Targets:  []target.Target{tgt},
+		imageMap: make(map[string]*cachedImage),
+	}
+	amdInfo := podInfo(pod)
+	amdInfo.Annotations[kubernetes.PodPlatformAnnotationKey] = "linux/amd64"
+
+	p.reconcilePods([]libk8s.PodInfo{amdInfo})
+
+	require.Len(t, tgt.removed, 1)
+	assert.Equal(t, indexDigest, tgt.removed[0].ImageID)
+	assert.Equal(t, "linux/arm64", tgt.removed[0].Platform)
+	assert.Equal(t, []string{"linux/amd64"}, p.sy.(*fakeScanner).platforms)
+}
+
+func TestOrphanCleanupWaitsForRunningImageID(t *testing.T) {
+	original := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = original })
+	internal.OperatorConfig = &internal.Config{DeleteOrphanImages: true}
+
+	unknown := podWith("unknown", "app", "")
+	kc, _ := fakeKubeClient(t, unknown)
+	tgt := &reconcileMockTarget{namespaceAware: true}
+	p := &Processor{K8s: kc, sy: &fakeScanner{}, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+	removed := []*libk8s.ContainerInfo{{Name: "old", Image: &liboci.RegistryImage{ImageID: "image"}}}
+
+	p.cleanupImagesIfNeeded(removed, "app", "linux/amd64", []interface{}{unknown}, nil)
+	assert.Empty(t, tgt.removed, "unknown running images must prevent orphan cleanup")
+
+	unknown.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+	p.cleanupImagesIfNeeded(removed, "app", "linux/amd64", []interface{}{unknown}, nil)
+	require.Len(t, tgt.removed, 1, "terminated containers must not keep an image active")
+}
+
+func TestOrphanCleanupWaitsForLastPodOfPlatform(t *testing.T) {
+	original := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = original })
+	internal.OperatorConfig = &internal.Config{DeleteOrphanImages: true}
+
+	const imageID = "registry.example.io/app@sha256:index"
+	sharedAMD := podWith("amd", "app", imageID)
+	runningARM := podWith("arm", "app", imageID)
+	runningARM.Spec.NodeName = "worker-arm"
+	kc, _ := fakeKubeClient(t, sharedAMD, runningARM)
+	tgt := &reconcileMockTarget{namespaceAware: true}
+	p := &Processor{K8s: kc, sy: &fakeScanner{}, Targets: []target.Target{tgt}, imageMap: make(map[string]*cachedImage)}
+	removed := []*libk8s.ContainerInfo{{Name: "old", Image: &liboci.RegistryImage{ImageID: imageID}}}
+
+	p.cleanupImagesIfNeeded(removed, "app", "linux/amd64", []interface{}{sharedAMD, runningARM}, nil)
+	assert.Empty(t, tgt.removed, "another AMD64 pod still runs the image")
+	p.cleanupImagesIfNeeded(removed, "app", "linux/amd64", []interface{}{runningARM}, nil)
+	require.Len(t, tgt.removed, 1)
+	assert.Equal(t, "linux/amd64", tgt.removed[0].Platform)
+	assert.Equal(t, imageID, tgt.removed[0].ImageID)
 }
 
 func TestCollectValidPodsAndReconcileLoop(t *testing.T) {
@@ -1233,9 +1491,9 @@ func annotatedCachedPod(t *testing.T, p *Processor, kc *kubernetes.KubeClient, u
 	t.Helper()
 	kc.UpdatePodAnnotation(podInfo(pod), []string{"c1"})
 	annotated := podInfo(pod)
-	annotated.Annotations = updated[pod.Name].Annotations
+	annotated.Annotations = withTestPlatform(updated[pod.Name].Annotations)
 	require.True(t, kc.HasAnnotation(annotated.Annotations, annotated.Containers[0]))
-	p.imageScanned(pod.Namespace, pod.Status.ContainerStatuses[0].ImageID, []*internaloci.AttestationSbom{cdxSbom})
+	p.imageScannedForPlatform(pod.Namespace, pod.Status.ContainerStatuses[0].ImageID, "linux/amd64", []*internaloci.AttestationSbom{cdxSbom})
 	return annotated
 }
 
@@ -1320,11 +1578,11 @@ func TestReconcilePods_UnannotatedPodUploadsToTargetWithoutInventoryOnce(t *test
 	p.reconcilePods([]libk8s.PodInfo{podInfo(pod)})
 	assert.Equal(t, []string{"{syft}"}, sbomsOf(dt.received))
 	assert.Equal(t, []string{"{syft}"}, sbomsOf(ociLike.received))
-	require.Equal(t, runningImg, updated[pod.Name].Annotations[annotationC1])
+	require.Equal(t, expectedProcessedAnnotation(runningImg), updated[pod.Name].Annotations[annotationC1])
 
 	// Subsequent reconcile tick with the now-annotated pod must not re-send to oci
 	annotated := podInfo(pod)
-	annotated.Annotations = updated[pod.Name].Annotations
+	annotated.Annotations = withTestPlatform(updated[pod.Name].Annotations)
 	dt.received = nil
 	ociLike.received = nil
 
@@ -1394,7 +1652,7 @@ func TestReconcilePods_PartialLoadFailureDoesNotAnnotateUnannotatedPod(t *testin
 	assert.Empty(t, dt.received)
 	assert.Equal(t, 1, sc.calls)
 	assert.Empty(t, updated[pod.Name].Annotations, "must not annotate pod while another target failed LoadImages")
-	alreadyInNs, cached := p.getCachedAttestations("app", runningImg)
+	alreadyInNs, cached := p.getCachedAttestationsForPlatform("app", runningImg, "linux/amd64")
 	assert.False(t, alreadyInNs, "must not mark namespace processed on partial LoadImages failure")
 	require.Len(t, cached, 1, "scan result must remain cached for the retry")
 
@@ -1407,7 +1665,7 @@ func TestReconcilePods_PartialLoadFailureDoesNotAnnotateUnannotatedPod(t *testin
 	assert.Equal(t, []string{"{syft}"}, sbomsOf(dt.received), "recovered target must receive cached SBOM")
 	assert.Empty(t, git.received, "already-healthy target must not be re-sent")
 	assert.Equal(t, 1, sc.calls, "must reuse cached scan result without running Syft again")
-	assert.Equal(t, runningImg, updated[pod.Name].Annotations[annotationC1], "pod should be annotated once all targets succeed")
+	assert.Equal(t, expectedProcessedAnnotation(runningImg), updated[pod.Name].Annotations[annotationC1], "pod should be annotated once all targets succeed")
 }
 
 func TestEnsureTargetFormat_ConvertsSpdxBeforePassingToTarget(t *testing.T) {

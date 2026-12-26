@@ -52,9 +52,9 @@ func TestTransformPodKeepsContainerImages(t *testing.T) {
 	assert.Equal(t, pod.Labels, got.Labels)
 	assert.Equal(t, pod.Annotations, got.Annotations)
 
-	// Still trimmed.
-	assert.Empty(t, got.Spec.NodeName)
-	assert.Empty(t, got.Status.Phase)
+	// Keep the scheduling node so the actual image platform can be resolved.
+	assert.Equal(t, pod.Spec.NodeName, got.Spec.NodeName)
+	assert.Equal(t, pod.Status.Phase, got.Status.Phase)
 
 	// The informer's object is not modified.
 	assert.Equal(t, []string{"--big"}, pod.Spec.Containers[0].Args)

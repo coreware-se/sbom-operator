@@ -221,7 +221,7 @@ func TestHandleProjectDeactivation_MultiClusterClosesCurrentClusterIntervalOnly(
 	assert.Equal(t, "2026-10-05T10:00:00Z/..", currentProps[1].Value, "cluster-b interval must remain open")
 }
 
-func TestHandleProjectDeactivation_DeleteModeDeletesAlreadyInactiveProject(t *testing.T) {
+func TestHandleProjectDeactivation_DeleteModeSkipsLegacyProject(t *testing.T) {
 	projectUUID := uuid.New()
 	deleteCalled := false
 
@@ -260,5 +260,5 @@ func TestHandleProjectDeactivation_DeleteModeDeletesAlreadyInactiveProject(t *te
 
 	err = g.handleProjectDeactivation(context.Background(), client, &proj, img, true)
 	require.NoError(t, err)
-	assert.True(t, deleteCalled, "already-inactive orphan project must still be deleted when deleteProject is true")
+	assert.False(t, deleteCalled, "legacy projects without platform identity must not be deleted")
 }

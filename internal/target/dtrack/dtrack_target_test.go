@@ -2,7 +2,9 @@ package dtrack
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -229,6 +231,25 @@ func TestIdentifyProjectNameAndVersion_TagAndDigestTemplate(t *testing.T) {
 			assert.Equal(t, tt.expectedVersion, version)
 		})
 	}
+}
+
+func TestPlatformProjectVersionsKeepConcurrentDigestsSeparate(t *testing.T) {
+	g := &DependencyTrackTarget{k8sClusterIdMode: "tag"}
+	project := func(imageID, platform string) (string, string) {
+		return g.identifyProjectNameAndVersion(&target.TargetContext{
+			Image:       &liboci.RegistryImage{Image: "registry.example.com/app/service:latest", ImageID: imageID},
+			Platform:    platform,
+			Pod:         &libk8s_real.PodInfo{PodNamespace: "default"},
+			Attestation: &oci.AttestationSbom{},
+		})
+	}
+	nameA, versionA := project("registry.example.com/app/service@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "linux/amd64")
+	nameB, versionB := project("registry.example.com/app/service@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "linux/amd64")
+	nameARM, versionARM := project("registry.example.com/app/service@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "linux/arm64")
+	assert.Equal(t, nameA, nameB)
+	assert.Equal(t, nameA, nameARM)
+	assert.NotEqual(t, versionA, versionB)
+	assert.NotEqual(t, versionA, versionARM)
 }
 
 func TestGetContainerNameFromAnnotationKey(t *testing.T) {
@@ -787,8 +808,10 @@ func TestLoadImagesResetsImageProjectMap(t *testing.T) {
 				"tags": [
 					{"name": "kubernetes-cluster=my-cluster"},
 					{"name": "sbom-operator"},
+					{"name": "sbom-operator-uploaded"},
 					{"name": "raw-image-id=alpine@sha256:new"},
-					{"name": "namespace=default"}
+					{"name": "namespace=default"},
+					{"name": "platform=linux/amd64"}
 				]
 			}]`))
 			return
@@ -820,13 +843,14 @@ func TestLoadImagesResetsImageProjectMap(t *testing.T) {
 	if assert.Len(t, images, 1) {
 		assert.Equal(t, "alpine@sha256:new", images[0].ImageID)
 		assert.Equal(t, "default", images[0].Namespace)
+		assert.Equal(t, "linux/amd64", images[0].Platform)
 	}
 
 	// The stale entry must be gone; only the current digest remains.
-	_, staleStillPresent := g.imageProjectMap["alpine@sha256:OLD"]
+	_, staleStillPresent := g.imageProjectMap[dtrackImageKey("alpine@sha256:OLD", "linux/amd64")]
 	assert.False(t, staleStillPresent, "stale digest entry must be cleared on LoadImages")
 
-	currentUUID, currentPresent := g.imageProjectMap["alpine@sha256:new"]
+	currentUUID, currentPresent := g.imageProjectMap[dtrackImageKey("alpine@sha256:new", "linux/amd64")]
 	assert.True(t, currentPresent)
 	assert.Len(t, currentUUID, 1)
 	assert.Equal(t, map[string]map[uuid.UUID]struct{}{
@@ -920,6 +944,382 @@ func TestProcessSbomReactivateWithoutUpload(t *testing.T) {
 	assert.Equal(t, 0, postBomCount, "BOM must not be re-uploaded when reactivating an existing project")
 }
 
+func TestProcessSbomUploadsPlatformSpecificProject(t *testing.T) {
+	var bomRequest string
+	var projectCreate, projectUpdate dtrack.Project
+	projectUUID := uuid.New()
+	imageHash := sha256.Sum256([]byte("alpine:3.14"))
+	expectedVersion := fmt.Sprintf("3.14-image-%x-linux-amd64", imageHash)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+			_, _ = w.Write([]byte(`{"version": "5.0.0"}`))
+		case r.URL.Path == "/api/v1/bom":
+			body, _ := io.ReadAll(r.Body)
+			bomRequest = string(body)
+			_, _ = w.Write([]byte(`{"token": "upload-token"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/event/token/"):
+			_, _ = w.Write([]byte(`{"status":"COMPLETED"}`))
+		case r.URL.Path == "/api/v1/project/lookup":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPut:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&projectCreate))
+			projectCreate.UUID = projectUUID
+			require.NoError(t, json.NewEncoder(w).Encode(projectCreate))
+		case r.URL.Path == "/api/v1/project/"+projectUUID.String() && r.Method == http.MethodGet:
+			require.NoError(t, json.NewEncoder(w).Encode(projectCreate))
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPost:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&projectUpdate))
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer ts.Close()
+
+	g := NewDependencyTrackTarget(ts.URL, "apikey", "", "", "", "", "my-cluster", "tag", "", "", "", true, false, "", false)
+	require.NoError(t, g.Initialize())
+	g.imageProjectMap = make(map[string]map[string]map[uuid.UUID]struct{})
+
+	err := g.ProcessSbom(context.Background(), &target.TargetContext{
+		Image:      &liboci.RegistryImage{ImageID: "alpine:3.14", Image: "alpine:3.14"},
+		Platform:   "linux/amd64",
+		Pod:        &libk8s_real.PodInfo{PodNamespace: "default"},
+		Containers: []*libk8s_real.ContainerInfo{{Name: "alpine"}},
+		Attestation: &oci.AttestationSbom{
+			MediaType: oci.CycloneDXJSONMediaType,
+			Sbom:      `{"bomFormat":"CycloneDX"}`,
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, bomRequest, `name="project"`)
+	assert.Contains(t, bomRequest, projectUUID.String())
+	assert.NotContains(t, bomRequest, `name="autoCreate"`)
+	assert.Equal(t, "library/alpine", projectCreate.Name)
+	assert.Equal(t, expectedVersion, projectCreate.Version)
+	assert.Contains(t, projectCreate.Tags, dtrack.Tag{Name: "kubernetes-cluster=my-cluster"})
+	assert.Contains(t, projectCreate.Tags, dtrack.Tag{Name: "sbom-operator"})
+	assert.Equal(t, "library/alpine", projectUpdate.Name)
+	assert.Equal(t, expectedVersion, projectUpdate.Version)
+	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "platform=linux/amd64"})
+	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "raw-image-id=alpine:3.14"})
+	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "sbom-operator-uploaded"})
+}
+
+func TestProcessSbomRejectsUnownedPlatformProject(t *testing.T) {
+	tests := []struct {
+		name   string
+		tags   []dtrack.Tag
+		parent *dtrack.ParentRef
+		status int
+	}{
+		{name: "unowned", tags: []dtrack.Tag{{Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}},
+		{name: "other cluster", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=other"}}},
+		{name: "other platform", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/arm64"}, {Name: "kubernetes-cluster=my-cluster"}}},
+		{name: "other image", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=other"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}},
+		{name: "other parent", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}, parent: &dtrack.ParentRef{UUID: uuid.New()}},
+		{name: "lookup failure", status: http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mutations := 0
+			projectUUID := uuid.New()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+					_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+				case r.URL.Path == "/api/v1/project/lookup":
+					if tt.status != 0 {
+						w.WriteHeader(tt.status)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(dtrack.Project{UUID: projectUUID})
+				case r.URL.Path == "/api/v1/project/"+projectUUID.String() && r.Method == http.MethodGet:
+					imageHash := sha256.Sum256([]byte("alpine:3.14"))
+					_ = json.NewEncoder(w).Encode(dtrack.Project{UUID: projectUUID, Name: "library/alpine", Version: fmt.Sprintf("3.14-image-%x-linux-amd64", imageHash), Tags: tt.tags, ParentRef: tt.parent})
+				default:
+					if r.Method != http.MethodGet {
+						mutations++
+					}
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+			defer ts.Close()
+			g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "my-cluster", "tag", "", "", "", true, false, "", false)
+			require.NoError(t, g.Initialize())
+			err := g.ProcessSbom(context.Background(), &target.TargetContext{
+				Image: &liboci.RegistryImage{Image: "alpine:3.14", ImageID: "alpine:3.14"}, Platform: "linux/amd64",
+				Pod: &libk8s_real.PodInfo{PodNamespace: "default"}, Attestation: &oci.AttestationSbom{Sbom: `{}`},
+			})
+			require.Error(t, err)
+			assert.Zero(t, mutations)
+		})
+	}
+}
+
+func TestPlatformProjectRequiresClusterScopeBeforeCreation(t *testing.T) {
+	for _, tt := range []struct{ cluster, mode string }{
+		{"", "tag"},
+		{"cluster", ""},
+		{"cluster", "unknown"},
+	} {
+		t.Run(tt.cluster+"/"+tt.mode, func(t *testing.T) {
+			projectRequests := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/api/v1/project") {
+					projectRequests++
+				}
+				_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+			}))
+			defer ts.Close()
+			g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", tt.cluster, tt.mode, "", "", "", true, false, "", false)
+			require.NoError(t, g.Initialize())
+			err := g.ProcessSbom(context.Background(), &target.TargetContext{
+				Image: &liboci.RegistryImage{Image: "alpine:3.14", ImageID: "alpine:3.14"}, Platform: "linux/amd64",
+				Pod: &libk8s_real.PodInfo{PodNamespace: "default"}, Attestation: &oci.AttestationSbom{Sbom: `{}`},
+			})
+			require.ErrorContains(t, err, "cluster ID")
+			assert.Zero(t, projectRequests)
+		})
+	}
+}
+
+func TestPlatformProjectRetriesFailedUploadWithoutInventoriedResult(t *testing.T) {
+	var project dtrack.Project
+	parentUUID := uuid.New()
+	uploads := 0
+	eventStatus := `"RUNNING"`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+			_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+		case r.URL.Path == "/api/v1/project/lookup":
+			if project.UUID == uuid.Nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			lookup := project
+			lookup.ParentRef = nil
+			_ = json.NewEncoder(w).Encode(lookup)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPut:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&project))
+			project.UUID = uuid.New()
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPost:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&project))
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]dtrack.Project{project})
+		case r.URL.Path == "/api/v1/project/"+project.UUID.String() && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/bom":
+			uploads++
+			if uploads == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"token":"accepted"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/event/token/"):
+			assert.Equal(t, "key", r.Header.Get("X-Api-Key"))
+			_, _ = fmt.Fprintf(w, `{"status":%s}`, eventStatus)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer ts.Close()
+
+	g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "cluster", "tag", parentUUID.String(), "", "", true, false, "", false)
+	require.NoError(t, g.ValidateConfig())
+	require.NoError(t, g.Initialize())
+	ctx := &target.TargetContext{
+		Image: &liboci.RegistryImage{Image: "alpine:3.14", ImageID: "alpine:3.14"}, Platform: "linux/amd64",
+		Pod: &libk8s_real.PodInfo{PodNamespace: "default"}, Attestation: &oci.AttestationSbom{Sbom: `{}`},
+	}
+	require.Error(t, g.ProcessSbom(context.Background(), ctx))
+	images, err := g.LoadImages(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, images, "a project whose BOM upload failed must not count as scanned")
+	require.ErrorContains(t, g.ProcessSbom(context.Background(), ctx), "RUNNING")
+	images, err = g.LoadImages(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, images, "a pending import must not count as scanned")
+	eventStatus = `"FAILED"`
+	require.ErrorContains(t, g.ProcessSbom(context.Background(), ctx), "processing failed")
+	images, err = g.LoadImages(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, images, "a failed import must not count as scanned")
+	require.ErrorContains(t, g.ProcessSbom(context.Background(), ctx), "retry is delayed")
+	assert.Equal(t, 2, uploads, "a failed event must not cause an immediate re-upload")
+	g.pendingMu.Lock()
+	pending := g.pendingBOMs[project.UUID]
+	pending.nextAttempt = time.Now().Add(-time.Second)
+	g.pendingBOMs[project.UUID] = pending
+	g.pendingMu.Unlock()
+	eventStatus = `null`
+	require.ErrorContains(t, g.ProcessSbom(context.Background(), ctx), "unknown")
+	eventStatus = `"COMPLETED"`
+	require.NoError(t, g.ProcessSbom(context.Background(), ctx))
+	require.NotNil(t, project.ParentRef)
+	assert.Equal(t, parentUUID, project.ParentRef.UUID)
+	images, err = g.LoadImages(context.Background())
+	require.NoError(t, err)
+	require.Len(t, images, 1)
+	assert.Equal(t, "linux/amd64", images[0].Platform)
+	assert.Equal(t, 3, uploads, "pending or unknown status must not trigger duplicate uploads")
+}
+
+func TestPlatformUploadReusesCompletedTokenAfterCacheLoadFailure(t *testing.T) {
+	var project dtrack.Project
+	uploads, inventoryReads := 0, 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+			_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+		case r.URL.Path == "/api/v1/project/lookup":
+			if project.UUID == uuid.Nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPut:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&project))
+			project.UUID = uuid.New()
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodPost:
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&project))
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && r.Method == http.MethodGet:
+			inventoryReads++
+			if inventoryReads == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]dtrack.Project{project})
+		case r.URL.Path == "/api/v1/project/"+project.UUID.String() && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/bom":
+			uploads++
+			_, _ = w.Write([]byte(`{"token":"accepted"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/event/token/"):
+			_, _ = w.Write([]byte(`{"status":"COMPLETED"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "cluster", "tag", "", "", "", true, false, "", false)
+	require.NoError(t, g.Initialize())
+	ctx := &target.TargetContext{
+		Image: &liboci.RegistryImage{Image: "alpine:3.14", ImageID: "alpine:3.14"}, Platform: "linux/amd64",
+		Pod: &libk8s_real.PodInfo{PodNamespace: "default"}, Attestation: &oci.AttestationSbom{Sbom: `{}`},
+	}
+	require.Error(t, g.ProcessSbom(context.Background(), ctx))
+	require.NoError(t, g.ProcessSbom(context.Background(), ctx))
+	assert.Equal(t, 2, inventoryReads)
+	assert.Equal(t, 1, uploads)
+}
+
+func TestLoadImagesKeepsCacheWhenLaterPageFails(t *testing.T) {
+	reads := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/v1/project" {
+			_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+			return
+		}
+		reads++
+		if reads == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("X-Total-Count", "51")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer ts.Close()
+
+	g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "cluster", "tag", "", "", "", true, false, "", false)
+	require.NoError(t, g.Initialize())
+	projectUUID := uuid.New()
+	g.putProjectInCache("default", "existing", projectUUID)
+	_, err := g.LoadImages(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, 2, reads)
+	assert.Contains(t, g.imageProjectMap["existing"]["default"], projectUUID)
+}
+
+func TestPlatformUploadsUseSeparateProjectsForConcurrentDigests(t *testing.T) {
+	projects := make(map[string]dtrack.Project)
+	var uploaded []string
+	key := func(name, version string) string { return name + "\x00" + version }
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+			_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+		case r.URL.Path == "/api/v1/project/lookup":
+			project, ok := projects[key(r.URL.Query().Get("name"), r.URL.Query().Get("version"))]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(project)
+		case r.URL.Path == "/api/v1/project" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
+			var project dtrack.Project
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&project))
+			if r.Method == http.MethodPut {
+				project.UUID = uuid.New()
+			}
+			projects[key(project.Name, project.Version)] = project
+			_ = json.NewEncoder(w).Encode(project)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/project/") && r.Method == http.MethodGet:
+			for _, project := range projects {
+				if r.URL.Path == "/api/v1/project/"+project.UUID.String() {
+					_ = json.NewEncoder(w).Encode(project)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/v1/bom":
+			require.NoError(t, r.ParseMultipartForm(1<<20))
+			uploaded = append(uploaded, r.FormValue("project"))
+			_, _ = w.Write([]byte(`{"token":"accepted"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/event/token/"):
+			_, _ = w.Write([]byte(`{"status":"COMPLETED"}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer ts.Close()
+
+	g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "cluster", "tag", "", "", "", true, false, "", false)
+	require.NoError(t, g.Initialize())
+	g.imageProjectMap = make(map[string]map[string]map[uuid.UUID]struct{})
+	for _, v := range []struct{ digest, platform, namespace string }{
+		{"sha256:aaa", "linux/amd64", "prod"},
+		{"sha256:bbb", "linux/amd64", "prod"},
+		{"sha256:aaa", "linux/arm64", "prod"},
+		{"sha256:aaa", "linux/amd64", "other"},
+	} {
+		ctx := &target.TargetContext{
+			Image:    &liboci.RegistryImage{Image: "example.com/app:latest", ImageID: "example.com/app@" + v.digest},
+			Platform: v.platform, Pod: &libk8s_real.PodInfo{PodNamespace: v.namespace}, Attestation: &oci.AttestationSbom{Sbom: `{}`},
+		}
+		require.NoError(t, g.ProcessSbom(context.Background(), ctx))
+	}
+	require.Len(t, projects, 3)
+	require.Len(t, uploaded, 4)
+	assert.NotEqual(t, uploaded[0], uploaded[1])
+	assert.NotEqual(t, uploaded[0], uploaded[2])
+	assert.NotEqual(t, uploaded[1], uploaded[2])
+	assert.Equal(t, uploaded[0], uploaded[3])
+}
+
 // TestProcessSbomDeactivatesSiblings verifies that uploading a new version causes
 // sibling versions under the same parent to be patched as inactive.
 func TestProcessSbomDeactivatesSiblings(t *testing.T) {
@@ -950,7 +1350,7 @@ func TestProcessSbomDeactivatesSiblings(t *testing.T) {
 			} else if r.URL.Query().Get("name") != "" {
 				_, _ = w.Write([]byte(`[
 					{"name": "library/alpine", "version": "3.14", "active": true, "uuid": "` + currentUUID + `", "tags": [{"name": "sbom-operator"}]},
-					{"name": "library/alpine", "version": "3.13", "parent": {"uuid": "` + parent + `"}, "active": true, "uuid": "` + siblingUUID + `", "tags": [{"name": "sbom-operator"}]},
+					{"name": "library/alpine", "version": "3.13", "parent": {"uuid": "` + parent + `"}, "active": true, "uuid": "` + siblingUUID + `", "tags": [{"name": "sbom-operator"}, {"name": "kubernetes-cluster=my-cluster"}]},
 					{"name": "library/alpine", "version": "3.12", "active": true, "uuid": "` + untaggedSiblingUUID + `", "tags": []},
 					{"name": "library/alpine", "version": "3.11", "active": false, "uuid": "` + inactiveSiblingUUID + `", "tags": [{"name": "sbom-operator"}]}
 				]`))
@@ -1054,7 +1454,7 @@ func TestDeactivate(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 "name": "library/alpine", "version": "3.13", "active": true,
 "uuid": "` + projectUUID + `",
-"tags": [{"name": "sbom-operator"}, {"name": "raw-image-id=alpine:3.13"}]
+"tags": [{"name": "sbom-operator"}, {"name": "kubernetes-cluster=my-cluster"}, {"name": "raw-image-id=alpine:3.13"}]
 }`))
 		case r.URL.Path == "/api/v1/project/"+inactiveUUID && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{
@@ -1096,6 +1496,46 @@ func TestDeactivate(t *testing.T) {
 	assert.True(t, g.ShouldDeactivateOrphans())
 }
 
+func TestDeactivateRetriesFailedProjectPatch(t *testing.T) {
+	projectID := uuid.New()
+	imageID, platform := "example/image@sha256:abc", "linux/amd64"
+	patches := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/version" || r.URL.Path == "/api/version":
+			_, _ = w.Write([]byte(`{"version":"5.2.3"}`))
+		case r.URL.Path == "/api/v1/project/"+projectID.String() && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(dtrack.Project{
+				UUID: projectID, Name: "fixture", Version: "1", Active: true,
+				Tags: []dtrack.Tag{{Name: sbomOperator}, {Name: kubernetesCluster + "=cluster"},
+					{Name: podNamespaceTagKey + "=app"}, {Name: rawImageId + "=" + imageID}, {Name: platformTagKey + "=" + platform}},
+			})
+		case r.URL.Path == "/api/v1/project/"+projectID.String() && r.Method == http.MethodPatch:
+			patches++
+			if patches == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	g := NewDependencyTrackTarget(server.URL, "key", "", "", "", "", "cluster", "tag", "", "", "", true, true, "", false)
+	require.NoError(t, g.Initialize())
+	key := dtrackImageKey(imageID, platform)
+	g.imageProjectMap = map[string]map[string]map[uuid.UUID]struct{}{key: {"app": {projectID: {}}}}
+	images := []*target.TargetImage{{RegistryImage: &liboci.RegistryImage{ImageID: imageID}, Platform: platform, Namespace: "app"}}
+
+	require.Error(t, g.Deactivate(context.Background(), images))
+	assert.Contains(t, g.imageProjectMap[key]["app"], projectID)
+	require.NoError(t, g.Deactivate(context.Background(), images))
+	assert.Equal(t, 2, patches)
+	assert.NotContains(t, g.imageProjectMap, key)
+}
+
 // TestDeactivateTagModeMultiCluster verifies that in tag mode, when a project is shared
 // across two clusters, Deactivate only removes the current cluster's tag and keeps the
 // project active via PATCH because another cluster is still using it.
@@ -1115,9 +1555,11 @@ func TestDeactivateTagModeMultiCluster(t *testing.T) {
 "uuid": "` + projectUUID + `",
 "tags": [
 {"name": "sbom-operator"},
+{"name": "sbom-operator-uploaded"},
 {"name": "kubernetes-cluster=my-cluster"},
 {"name": "kubernetes-cluster=other-cluster"},
 {"name": "raw-image-id=alpine:3.13"},
+{"name": "platform=linux/amd64"},
 {"name": "namespace="}
 ]
 }]`))
@@ -1129,7 +1571,8 @@ func TestDeactivateTagModeMultiCluster(t *testing.T) {
 {"name": "sbom-operator"},
 {"name": "kubernetes-cluster=my-cluster"},
 {"name": "kubernetes-cluster=other-cluster"},
-{"name": "raw-image-id=alpine:3.13"}
+{"name": "raw-image-id=alpine:3.13"},
+{"name": "platform=linux/amd64"}
 ]
 }`))
 		case r.URL.Path == "/api/v1/project/"+projectUUID && r.Method == http.MethodPatch:
@@ -1146,7 +1589,7 @@ func TestDeactivateTagModeMultiCluster(t *testing.T) {
 	err := g.Initialize()
 	assert.NoError(t, err)
 
-	targetImages := []*target.TargetImage{{RegistryImage: &liboci.RegistryImage{ImageID: "alpine:3.13", Image: "alpine:3.13"}}}
+	targetImages := []*target.TargetImage{{RegistryImage: &liboci.RegistryImage{ImageID: "alpine:3.13", Image: "alpine:3.13"}, Platform: "linux/amd64"}}
 	_ = g.Deactivate(context.Background(), targetImages)
 
 	// Exactly one PATCH call: keeps project active while removing my-cluster tag
@@ -1172,8 +1615,10 @@ func TestLoadImagesSkipsInactiveProjects(t *testing.T) {
 				 "tags": [
 					{"name": "kubernetes-cluster=my-cluster"},
 					{"name": "sbom-operator"},
+					{"name": "sbom-operator-uploaded"},
 					{"name": "raw-image-id=alpine:3.14"},
-					{"name": "namespace=default"}
+					{"name": "namespace=default"},
+					{"name": "platform=linux/amd64"}
 				 ]},
 				{"name": "library/alpine", "version": "3.13", "active": false,
 				 "uuid": "` + inactiveUUID + `",
@@ -1181,7 +1626,8 @@ func TestLoadImagesSkipsInactiveProjects(t *testing.T) {
 					{"name": "kubernetes-cluster=my-cluster"},
 					{"name": "sbom-operator"},
 					{"name": "raw-image-id=alpine:3.13"},
-					{"name": "namespace=default"}
+					{"name": "namespace=default"},
+					{"name": "platform=linux/amd64"}
 				 ]}
 			]`))
 			return
@@ -1372,7 +1818,9 @@ func TestPrefixMode_RemoveAndDeactivateOrphans(t *testing.T) {
 						"tags": [
 						{"name": "namespace=production"},
 						{"name": "sbom-operator"},
-						{"name": "raw-image-id=` + imageID + `"}
+						{"name": "sbom-operator-uploaded"},
+						{"name": "raw-image-id=` + imageID + `"},
+						{"name": "platform=linux/amd64"}
 						]
 						}]`))
 					return
@@ -1389,7 +1837,8 @@ func TestPrefixMode_RemoveAndDeactivateOrphans(t *testing.T) {
 						"tags": [
 						{"name": "namespace=production"},
 						{"name": "sbom-operator"},
-						{"name": "raw-image-id=` + imageID + `"}
+						{"name": "raw-image-id=` + imageID + `"},
+						{"name": "platform=linux/amd64"}
 						]
 						}`))
 					return
@@ -1399,6 +1848,7 @@ func TestPrefixMode_RemoveAndDeactivateOrphans(t *testing.T) {
 				if r.Method == tt.expectedMethod && strings.HasPrefix(r.URL.Path, "/api/v1/project") {
 					actionCalled = true
 					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{}`))
 					return
 				}
 
@@ -1424,13 +1874,14 @@ func TestPrefixMode_RemoveAndDeactivateOrphans(t *testing.T) {
 			loaded, err := g.LoadImages(context.Background())
 			require.NoError(t, err)
 			require.Len(t, loaded, 1)
-			require.Contains(t, g.imageProjectMap[imageID], "production")
+			require.Contains(t, g.imageProjectMap[dtrackImageKey(imageID, "linux/amd64")], "production")
 
 			// Step 2: Processor passes Namespace == "" for non-namespace-aware targets
 			orphanInput := []*target.TargetImage{
 				{
 					RegistryImage: &liboci.RegistryImage{ImageID: imageID},
 					Namespace:     "", // Crucial: simulates handleOrphanImages / globalOrphans behavior
+					Platform:      "linux/amd64",
 				},
 			}
 
@@ -1443,7 +1894,7 @@ func TestPrefixMode_RemoveAndDeactivateOrphans(t *testing.T) {
 
 			// Step 3: Verify DT API was called and local cache entry was cleaned up
 			assert.True(t, actionCalled, "Expected %s request to be sent to Dependency-Track for prefix-mode project", tt.expectedMethod)
-			assert.NotContains(t, g.imageProjectMap, imageID, "Expected project entry to be removed from imageProjectMap after cleanup")
+			assert.NotContains(t, g.imageProjectMap, dtrackImageKey(imageID, "linux/amd64"), "Expected project entry to be removed from imageProjectMap after cleanup")
 		})
 	}
 }
@@ -1648,8 +2099,10 @@ func TestLoadImages_EmptyNamespaceFallbackAndDeduplication(t *testing.T) {
 						Active:  true,
 						Tags: []dtrack.Tag{
 							{Name: sbomOperator},
+							{Name: sbomUploaded},
 							{Name: kubernetesCluster + "=dev_eu"},
 							{Name: rawImageId + "=" + legacyImageID},
+							{Name: platformTagKey + "=linux/amd64"},
 						},
 					},
 				}
@@ -1673,7 +2126,7 @@ func TestLoadImages_EmptyNamespaceFallbackAndDeduplication(t *testing.T) {
 		assert.Equal(t, legacyImageID, images[0].ImageID)
 		assert.Equal(t, "", images[0].Namespace)
 
-		_, cached := g.imageProjectMap[legacyImageID][""][legacyUUID]
+		_, cached := g.imageProjectMap[dtrackImageKey(legacyImageID, "linux/amd64")][""][legacyUUID]
 		assert.True(t, cached, "expected legacy project without namespace tag to be cached under empty namespace")
 	})
 
@@ -1692,9 +2145,11 @@ func TestLoadImages_EmptyNamespaceFallbackAndDeduplication(t *testing.T) {
 						Active:  true,
 						Tags: []dtrack.Tag{
 							{Name: sbomOperator},
+							{Name: sbomUploaded},
 							{Name: podNamespaceTagKey + "=app"},
 							{Name: kubernetesCluster + "=dev_eu/app"},
 							{Name: rawImageId + "=" + nsModeImageID},
+							{Name: platformTagKey + "=linux/amd64"},
 						},
 					},
 				}
@@ -1930,8 +2385,8 @@ func TestDeactivateSiblingVersions_DeactivatesSiblingWithOwnRawImageID(t *testin
 
 // Another cluster (tag mode) rewrote raw-image-id after this cluster registered the project.
 // Removing the pod here must still drop this cluster's tags, while the project stays active
-// because the other cluster still uses it.
-func TestDeactivate_RawImageIDRewrittenByOtherCluster_StillCleansOwnTags(t *testing.T) {
+// A legacy project whose image identity changed cannot safely be removed.
+func TestRemove_RawImageIDRewrittenByOtherClusterIsNotModified(t *testing.T) {
 	projectUUID := uuid.New()
 	ownDigest := "registry.example.io/app/svc@sha256:aaa111"
 	otherDigest := "registry.example.io/app/svc@sha256:bbb222"
@@ -1983,15 +2438,7 @@ func TestDeactivate_RawImageIDRewrittenByOtherCluster_StillCleansOwnTags(t *test
 	}))
 
 	assert.Equal(t, 0, deleteCalls, "project is still used by cluster_b and must not be deleted")
-	require.Equal(t, 1, patchCalls, "own cluster/namespace tags must be removed")
-	tagNames := make([]string, 0, len(patched.Tags))
-	for _, tg := range patched.Tags {
-		tagNames = append(tagNames, tg.Name)
-	}
-	assert.NotContains(t, tagNames, kubernetesCluster+"=cluster_a")
-	assert.NotContains(t, tagNames, podNamespaceTagKey+"=app")
-	assert.Contains(t, tagNames, kubernetesCluster+"=cluster_b")
-	assert.True(t, patched.Active, "project stays active for cluster_b")
+	assert.Zero(t, patchCalls, "ambiguous legacy projects must not be modified")
 }
 
 // Tag mode (no namespace in cluster id): ns1 runs digest A, ns2 runs digest B of the same

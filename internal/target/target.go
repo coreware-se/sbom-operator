@@ -13,6 +13,7 @@ import (
 
 type TargetContext struct {
 	Image           *oci.RegistryImage
+	Platform        string
 	Containers      []*libk8s.ContainerInfo
 	Pod             *libk8s.PodInfo
 	Attestation     *internaloci.AttestationSbom
@@ -38,6 +39,7 @@ type Target interface {
 
 type TargetImage struct {
 	*oci.RegistryImage
+	Platform  string
 	Namespace string
 	// RemovedAt is the time the image stopped running, if known (e.g. from the container's
 	// termination state). Zero means unknown; targets then use the time the removal was detected.
@@ -86,4 +88,10 @@ func NewContext(image *oci.RegistryImage, pod *libk8s.PodInfo, attestation *inte
 		PodCreationTime: podCreationTime,
 		Containers:      containers,
 	}
+}
+
+func NewPlatformContext(image *oci.RegistryImage, platform string, pod *libk8s.PodInfo, attestation *internaloci.AttestationSbom, deploymentTime time.Time, podCreationTime time.Time, containers []*libk8s.ContainerInfo) *TargetContext {
+	ctx := NewContext(image, pod, attestation, deploymentTime, podCreationTime, containers)
+	ctx.Platform = platform
+	return ctx
 }
