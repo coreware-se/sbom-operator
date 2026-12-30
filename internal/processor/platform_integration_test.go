@@ -202,8 +202,22 @@ func TestPlatformPipelineScansAndUploadsSeparateSBOMs(t *testing.T) {
 	p.scanPod(kube.ExtractPodInfos(*wrongPod))
 	require.NotContains(t, updated[missingPod.Name].Annotations, annotationC1)
 	require.NotContains(t, updated[wrongPod.Name].Annotations, annotationC1)
-	kube.SetNodeEvidenceResolver(&fixtureNodeEvidence{digest: amdConfig.String()})
+
+	denied := &fixtureNodeEvidence{err: fmt.Errorf("agent denied")}
+	kube.SetNodeEvidenceResolver(denied)
+	uploadsBeforeDenied := len(uploads)
 	p.scanPod(kube.ExtractPodInfos(*missingPod))
+	require.Equal(t, 1, denied.calls)
+	require.Len(t, uploads, uploadsBeforeDenied)
+	require.NotContains(t, updated[missingPod.Name].Annotations, annotationC1)
+	missingInfo := kube.ExtractPodInfos(*missingPod)
+	_, err = kube.EnsurePodPlatform(context.Background(), &missingInfo)
+	require.NoError(t, err)
+	require.False(t, p.verifyInventoryPlatforms([]libk8s.PodInfo{missingInfo}))
+	require.Equal(t, 2, denied.calls)
+
+	kube.SetNodeEvidenceResolver(&fixtureNodeEvidence{digest: amdConfig.String()})
+	p.retryFailedPod(kube.ExtractPodInfos(*missingPod))
 	require.Equal(t, imageID+"#linux/amd64#config="+amdConfig.String(), updated[missingPod.Name].Annotations[annotationC1])
 	p.scanPod(kube.ExtractPodInfos(*mixedPod))
 	require.Contains(t, updated[mixedPod.Name].Annotations, annotationC1)
@@ -243,8 +257,11 @@ func TestPlatformPipelineScansAndUploadsSeparateSBOMs(t *testing.T) {
 
 type fixtureNodeEvidence struct {
 	digest string
+	err    error
+	calls  int
 }
 
 func (f *fixtureNodeEvidence) Resolve(_ context.Context, _, _ string) (string, error) {
-	return f.digest, nil
+	f.calls++
+	return f.digest, f.err
 }
