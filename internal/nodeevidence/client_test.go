@@ -18,6 +18,20 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+func TestFromSettingsOptionalSSH(t *testing.T) {
+	for _, entries := range [][]string{nil, {}, {""}, {"  "}} {
+		client, err := FromSettings("", "", "", entries)
+		require.NoError(t, err)
+		require.Nil(t, client)
+	}
+	for _, entries := range [][]string{{"invalid"}, {"", "node=localhost:22"}} {
+		_, err := FromSettings("", "", "", entries)
+		require.ErrorContains(t, err, "invalid node evidence host mapping")
+	}
+	_, err := FromSettings("reader", "", "", []string{""})
+	require.Error(t, err)
+}
+
 func TestClientRequiresKnownHostAndAcceptsOnlyDigest(t *testing.T) {
 	_, serverKey, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)

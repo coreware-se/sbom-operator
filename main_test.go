@@ -1,8 +1,13 @@
 package main
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +19,49 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStartupWithOptionalNodeEvidence(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	pair := server.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "client.crt")
+	keyFile := filepath.Join(dir, "client.key")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}), 0600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600))
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		err  string
+	}{
+		{name: "default"},
+		{name: "agent without SSH", args: []string{
+			"--node-evidence-agent-namespace=sbom-operator-system",
+			"--node-evidence-agent-cert-file=" + certFile,
+			"--node-evidence-agent-key-file=" + keyFile,
+			"--node-evidence-agent-ca-file=" + certFile,
+		}},
+		{name: "malformed SSH mapping", args: []string{"--node-evidence-ssh-hosts=invalid"}, err: "invalid node evidence host mapping"},
+		{name: "incomplete SSH configuration", args: []string{"--node-evidence-ssh-user=reader"}, err: "configure node evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newRootCmd()
+			cmd.SetArgs(tc.args)
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.Run = func(*cobra.Command, []string) {}
+			err := cmd.Execute()
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
 
 func TestDtrackDefaultCycloneDXStartupWarning(t *testing.T) {
 	tests := []struct {

@@ -21,7 +21,8 @@ type Client struct {
 
 // FromSettings returns nil when node evidence is not configured.
 func FromSettings(user, privateKeyFile, knownHostsFile string, entries []string) (*Client, error) {
-	if user == "" && privateKeyFile == "" && knownHostsFile == "" && len(entries) == 0 {
+	if user == "" && privateKeyFile == "" && knownHostsFile == "" &&
+		(len(entries) == 0 || (len(entries) == 1 && strings.TrimSpace(entries[0]) == "")) {
 		return nil, nil
 	}
 	hosts := make(map[string]string, len(entries))
