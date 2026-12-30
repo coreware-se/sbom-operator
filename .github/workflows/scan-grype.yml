@@ -15,4 +15,4 @@ jobs:
   scan-scan:
     uses: ckotzbauer/actions-toolkit/.github/workflows/toolkit-scan.yml@6e7ef592313184986c690f8b3951e51e091e51a2 # 0.58.4
     with:
-      docker-tag: ghcr.io/ckotzbauer/sbom-operator:latest
+      docker-tag: ghcr.io/coreware-se/sbom-operator:latest

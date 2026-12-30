@@ -36,19 +36,57 @@ func TestDaemonSetDesignCoversObservedTaintsAndRequiresIdentity(t *testing.T) {
 	require.Equal(t, "sbom-node-agent", pod.ServiceAccountName)
 	require.NotNil(t, pod.AutomountServiceAccountToken)
 	require.False(t, *pod.AutomountServiceAccountToken)
-	require.Len(t, pod.Containers, 1)
+	require.Len(t, pod.Containers, 2)
 	container := pod.Containers[0]
 	require.Contains(t, container.Image, "@@")
+	require.Contains(t, container.Args, "--evidence-socket=/run/node-agent/evidence.sock")
 	require.Contains(t, container.Args, "--identity-namespace=$(POD_NAMESPACE)")
 	require.Contains(t, container.Args, "--identity-service-account=sbom-node-agent")
 	require.Contains(t, container.Args, "--identity-pod=$(POD_NAME)")
 	require.Contains(t, container.Args, "--identity-pod-uid=$(POD_UID)")
+	require.NotNil(t, container.ReadinessProbe)
+	require.NotNil(t, container.ReadinessProbe.Exec)
+	require.Equal(t, []string{
+		"/usr/local/bin/sbom-node-agent",
+		"--readiness-check",
+		"--evidence-socket=/run/node-agent/evidence.sock",
+		"--readiness-address=127.0.0.1:9443",
+		"--tls-cert=/var/run/node-agent/tls/bundle.pem",
+		"--tls-key=/var/run/node-agent/tls/bundle.pem",
+		"--client-ca=/var/run/node-agent/client-ca/ca.crt",
+		"--client-uri=@@OPERATOR_CLIENT_URI@@",
+	}, container.ReadinessProbe.Exec.Command)
+	require.Greater(t, container.ReadinessProbe.TimeoutSeconds, int32(2))
 	require.NotNil(t, container.SecurityContext.AllowPrivilegeEscalation)
 	require.False(t, *container.SecurityContext.AllowPrivilegeEscalation)
 	require.NotNil(t, pod.SecurityContext.RunAsNonRoot)
 	require.True(t, *pod.SecurityContext.RunAsNonRoot)
+	require.NotNil(t, pod.SecurityContext.RunAsUser)
+	require.Equal(t, int64(65532), *pod.SecurityContext.RunAsUser)
+	require.NotNil(t, pod.SecurityContext.RunAsGroup)
+	require.Equal(t, int64(65532), *pod.SecurityContext.RunAsGroup)
+	require.NotNil(t, pod.SecurityContext.FSGroup)
+	require.Equal(t, int64(65532), *pod.SecurityContext.FSGroup)
+	require.NotNil(t, pod.SecurityContext.SeccompProfile)
+	require.Equal(t, corev1.SeccompProfileTypeRuntimeDefault, pod.SecurityContext.SeccompProfile.Type)
 
-	var socket, certificate, apiToken bool
+	require.NotNil(t, container.SecurityContext.ReadOnlyRootFilesystem)
+	require.True(t, *container.SecurityContext.ReadOnlyRootFilesystem)
+	require.ElementsMatch(t, []corev1.Capability{"ALL"}, container.SecurityContext.Capabilities.Drop)
+	proxy := pod.Containers[1]
+	require.Equal(t, "evidence-proxy", proxy.Name)
+	require.Equal(t, []string{"/usr/local/bin/sbom-node-proxy"}, proxy.Command)
+	require.Contains(t, proxy.Args, "--containerd-socket=/run/containerd/containerd.sock")
+	require.Contains(t, proxy.Args, "--evidence-socket=/run/node-agent/evidence.sock")
+	require.NotNil(t, proxy.SecurityContext.RunAsGroup)
+	require.Equal(t, int64(0), *proxy.SecurityContext.RunAsGroup)
+	require.NotNil(t, proxy.SecurityContext.AllowPrivilegeEscalation)
+	require.False(t, *proxy.SecurityContext.AllowPrivilegeEscalation)
+	require.ElementsMatch(t, []corev1.Capability{"ALL"}, proxy.SecurityContext.Capabilities.Drop)
+	require.NotNil(t, proxy.SecurityContext.ReadOnlyRootFilesystem)
+	require.True(t, *proxy.SecurityContext.ReadOnlyRootFilesystem)
+
+	var socket, evidenceSocket, certificate, apiToken bool
 	for _, volume := range pod.Volumes {
 		switch volume.Name {
 		case "containerd":
@@ -56,7 +94,15 @@ func TestDaemonSetDesignCoversObservedTaintsAndRequiresIdentity(t *testing.T) {
 			require.Contains(t, volume.HostPath.Path, "@@")
 			require.NotNil(t, volume.HostPath.Type)
 			require.Equal(t, corev1.HostPathSocket, *volume.HostPath.Type)
+			require.NotContains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd", MountPath: "/run/containerd/containerd.sock", ReadOnly: true})
+			require.Contains(t, proxy.VolumeMounts, corev1.VolumeMount{Name: "containerd", MountPath: "/run/containerd/containerd.sock", ReadOnly: true})
 			socket = true
+		case "evidence-proxy":
+			require.NotNil(t, volume.EmptyDir)
+			require.Equal(t, corev1.StorageMediumMemory, volume.EmptyDir.Medium)
+			require.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "evidence-proxy", MountPath: "/run/node-agent", ReadOnly: true})
+			require.Contains(t, proxy.VolumeMounts, corev1.VolumeMount{Name: "evidence-proxy", MountPath: "/run/node-agent"})
+			evidenceSocket = true
 		case "identity":
 			require.NotNil(t, volume.Projected)
 			for _, source := range volume.Projected.Sources {
@@ -81,7 +127,7 @@ func TestDaemonSetDesignCoversObservedTaintsAndRequiresIdentity(t *testing.T) {
 			}
 		}
 	}
-	require.True(t, socket && certificate && apiToken)
+	require.True(t, socket && evidenceSocket && certificate && apiToken)
 }
 
 func TestOperatorProjectionUsesClientIdentityAndScopedTrust(t *testing.T) {

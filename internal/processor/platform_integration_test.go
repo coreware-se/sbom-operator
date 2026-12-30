@@ -180,7 +180,7 @@ func TestPlatformPipelineScansAndUploadsSeparateSBOMs(t *testing.T) {
 	armPod.Status.ContainerStatuses[0].Image = armConfig.String()
 	sharedPod.Status.ContainerStatuses[0].Image = amdConfig.String()
 	missingPod.Status.ContainerStatuses[0].Image = ref.Name()
-	wrongPod.Status.ContainerStatuses[0].Image = armConfig.String()
+	wrongPod.Status.ContainerStatuses[0].Image = "sha256:" + strings.Repeat("d", 64)
 	mixedPod.Spec.Containers = []corev1.Container{{Name: "c1", Image: ref.Name()}, {Name: "c2", Image: ref.Name()}}
 	mixedPod.Status.ContainerStatuses[0].Image = amdConfig.String()
 	mixedPod.Status.ContainerStatuses[1].Image = armConfig.String()
@@ -207,7 +207,7 @@ func TestPlatformPipelineScansAndUploadsSeparateSBOMs(t *testing.T) {
 	require.Equal(t, imageID+"#linux/amd64#config="+amdConfig.String(), updated[missingPod.Name].Annotations[annotationC1])
 	p.scanPod(kube.ExtractPodInfos(*mixedPod))
 	require.Contains(t, updated[mixedPod.Name].Annotations, annotationC1)
-	require.NotContains(t, updated[mixedPod.Name].Annotations, "ckotzbauer.sbom-operator.io/c2")
+	require.Equal(t, imageID+"#linux/arm64#config="+armConfig.String(), updated[mixedPod.Name].Annotations["ckotzbauer.sbom-operator.io/c2"])
 	p.scanPod(kube.ExtractPodInfos(*fallbackPod))
 	require.Equal(t, imageID+"#linux/amd64#config="+amdConfig.String(), updated[fallbackPod.Name].Annotations[annotationC1])
 	require.Equal(t, imageID+"#linux/386#config="+config386.String(), updated[fallbackPod.Name].Annotations["ckotzbauer.sbom-operator.io/c2"])

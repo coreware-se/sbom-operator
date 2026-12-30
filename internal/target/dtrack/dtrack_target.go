@@ -86,6 +86,38 @@ const (
 	deploymentTimestampGroup string = "deployment-timestamp"
 )
 
+func isReservedProjectTag(tag string) bool {
+	key, _, _ := strings.Cut(tag, "=")
+	switch key {
+	case kubernetesCluster, sbomOperator, sbomUploaded, rawImageId, platformTagKey, sbomScopeTagKey, podNamespaceTagKey, deployedStageTagKey:
+		return true
+	default:
+		return false
+	}
+}
+
+func projectIdentityMatches(tags []dtrack.Tag, imageID, platform string) bool {
+	if imageID == "" || platform == "" {
+		return false
+	}
+	foundImage, foundPlatform := false, false
+	for _, tag := range tags {
+		if value, ok := strings.CutPrefix(tag.Name, rawImageId+"="); ok {
+			if value != imageID {
+				return false
+			}
+			foundImage = true
+		}
+		if value, ok := strings.CutPrefix(tag.Name, platformTagKey+"="); ok {
+			if value != platform {
+				return false
+			}
+			foundPlatform = true
+		}
+	}
+	return foundImage && foundPlatform
+}
+
 func dtrackImageKey(imageID, platform string) string {
 	if platform == "" {
 		return imageID
@@ -681,12 +713,20 @@ func (g *DependencyTrackTarget) ProcessSbom(ctx context.Context, tctx *target.Ta
 
 	for podLabelKey, podLabelValue := range tctx.Pod.Labels {
 		podLabel := fmt.Sprintf("%s=%s", podLabelKey, podLabelValue)
+		if tctx.Platform != "" && isReservedProjectTag(podLabel) {
+			logrus.Warnf("Skipping pod label %q because it uses a reserved Dependency-Track tag", podLabelKey)
+			continue
+		}
 		if !containsTag(project.Tags, podLabel) && (reg == nil || reg.MatchString(podLabelKey)) {
 			project.Tags = append(project.Tags, dtrack.Tag{Name: podLabel})
 		}
 	}
 
 	for _, tag := range g.renderTemplatedTags(tctx, projectName, version) {
+		if tctx.Platform != "" && isReservedProjectTag(tag) {
+			logrus.Warn("Skipping templated tag because it uses a reserved Dependency-Track tag")
+			continue
+		}
 		if !containsTag(project.Tags, tag) {
 			project.Tags = append(project.Tags, dtrack.Tag{Name: tag})
 		}
@@ -785,8 +825,7 @@ func (g *DependencyTrackTarget) ensurePlatformProject(ctx context.Context, clien
 		return dtrack.Project{}, fmt.Errorf("read Dependency-Track project %s:%s: %w", name, version, err)
 	}
 	if project.UUID != projectUUID || project.Name != name || project.Version != version ||
-		getRawImageId(project.Tags) != tctx.Image.ImageID ||
-		getPlatformTag(project.Tags) != tctx.Platform || !containsTag(project.Tags, sbomOperator) ||
+		!projectIdentityMatches(project.Tags, tctx.Image.ImageID, tctx.Platform) || !containsTag(project.Tags, sbomOperator) ||
 		!g.projectBelongsToCluster(&project) {
 		return dtrack.Project{}, fmt.Errorf("Dependency-Track project %s:%s is not owned by this operator for image %s and platform %s", name, version, tctx.Image.ImageID, tctx.Platform)
 	}
@@ -1189,11 +1228,13 @@ func (g *DependencyTrackTarget) LoadImages(ctx context.Context) ([]*target.Targe
 				}
 			}
 
-			if imageRelatesToCluster && sbomOperatorPropFound && containsTag(project.Tags, sbomUploaded) && len(imageId) > 0 && platform != "" {
+			if imageRelatesToCluster && sbomOperatorPropFound && containsTag(project.Tags, sbomUploaded) {
+				if !projectIdentityMatches(project.Tags, imageId, platform) {
+					return nil, fmt.Errorf("Dependency-Track project %s:%s has missing or conflicting image and platform tags", project.Name, project.Version)
+				}
 				parsedPlatform, err := stereoscopeimage.NewPlatform(platform)
 				if err != nil {
-					logrus.WithError(err).Warnf("Skipping Dependency-Track project %s:%s with invalid platform tag", project.Name, project.Version)
-					continue
+					return nil, fmt.Errorf("Dependency-Track project %s:%s has an invalid platform tag: %w", project.Name, project.Version, err)
 				}
 				platform = parsedPlatform.String()
 				if !g.isNamespaceMode() && len(namespaces) == 0 {
@@ -1493,7 +1534,7 @@ func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, c
 		owned = containsTag(project.Tags, sbomOperator) && g.projectBelongsToCluster(project)
 	}
 	if !owned {
-		logrus.Debugf("Skipping cleanup of Dependency-Track project '%s:%s' because it is not owned in platform %s", project.Name, project.Version, img.Platform)
+		logrus.Warnf("Skipping cleanup of Dependency-Track project '%s:%s' because ownership or platform identity could not be verified", project.Name, project.Version)
 		return nil
 	}
 
@@ -1593,8 +1634,8 @@ func (g *DependencyTrackTarget) handleProjectDeactivation(ctx context.Context, c
 }
 
 func (g *DependencyTrackTarget) ownsProjectInScope(project *dtrack.Project, img *target.TargetImage) bool {
-	if !containsTag(project.Tags, sbomOperator) || img.Platform == "" || getPlatformTag(project.Tags) != img.Platform ||
-		img.ImageID == "" || getRawImageId(project.Tags) != img.ImageID || g.k8sClusterId == "" {
+	if !containsTag(project.Tags, sbomOperator) || !projectIdentityMatches(project.Tags, img.ImageID, img.Platform) ||
+		g.k8sClusterId == "" {
 		return false
 	}
 	if g.isPrefixMode() {

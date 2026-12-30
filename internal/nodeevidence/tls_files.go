@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"time"
 )
 
 func loadTLSFiles(certFile, keyFile, caFile string) (tls.Certificate, *x509.CertPool, error) {
@@ -21,6 +22,14 @@ func loadTLSFiles(certFile, keyFile, caFile string) (tls.Certificate, *x509.Cert
 	}
 	if err != nil {
 		return cert, nil, fmt.Errorf("load TLS certificate: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return cert, nil, fmt.Errorf("parse TLS certificate: %w", err)
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return cert, nil, fmt.Errorf("TLS certificate is not currently valid")
 	}
 	ca, err := os.ReadFile(caFile)
 	if err != nil {

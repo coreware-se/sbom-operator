@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   auto-release:
+    if: github.repository == 'ckotzbauer/sbom-operator'
     uses: ckotzbauer/actions-toolkit/.github/workflows/toolkit-auto-release.yml@6e7ef592313184986c690f8b3951e51e091e51a2 # 0.58.4
     with:
       release-workflow: create-release.yml

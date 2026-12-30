@@ -1170,7 +1170,14 @@ func getChangedContainers(oldPod, newPod libk8s.PodInfo) ([]*libk8s.ContainerInf
 	}
 
 	for _, c := range oldPod.Containers {
-		if !containsContainerImage(newPod.Containers, c.Image.ImageID) {
+		found := false
+		for _, current := range newPod.Containers {
+			if current.Name == c.Name && current.Image.ImageID == c.Image.ImageID {
+				found = true
+				break
+			}
+		}
+		if !found {
 			removedContainers = append(removedContainers, c)
 		}
 	}
@@ -1208,16 +1215,6 @@ func collectAllImages(pods []libk8s.PodInfo) map[string][]*target.TargetImage {
 	}
 
 	return allImages
-}
-
-func containsContainerImage(containers []*libk8s.ContainerInfo, image string) bool {
-	for _, c := range containers {
-		if c.Image.ImageID == image {
-			return true
-		}
-	}
-
-	return false
 }
 
 // containerStopTimesByImage returns, per ImageID of the given containers, when that image stopped

@@ -15,7 +15,9 @@ node-agent-build:
 	cp deploy/node-agent/Dockerfile.dockerignore $(TEMPDIR)/node-agent/linux_amd64/.dockerignore
 	cp deploy/node-agent/Dockerfile.dockerignore $(TEMPDIR)/node-agent/linux_arm64/.dockerignore
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $(TEMPDIR)/node-agent/linux_amd64/sbom-node-agent ./cmd/sbom-node-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $(TEMPDIR)/node-agent/linux_amd64/sbom-node-proxy ./cmd/sbom-node-proxy
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o $(TEMPDIR)/node-agent/linux_arm64/sbom-node-agent ./cmd/sbom-node-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o $(TEMPDIR)/node-agent/linux_arm64/sbom-node-proxy ./cmd/sbom-node-proxy
 
 # Run against the configured Kubernetes cluster in ~/.kube/config
 run: fmt vet

@@ -18,7 +18,7 @@ type runtimeManifest struct {
 }
 
 // resolveRuntimeManifest uses the runtime's config digest to identify a unique
-// manifest, including a supported fallback architecture on a 64-bit node.
+// manifest, including an architecture emulated on the node.
 func resolveRuntimeManifest(ctx context.Context, imageID string, registryOptions *image.RegistryOptions, node *image.Platform, configDigest string) (*runtimeManifest, error) {
 	if node == nil {
 		return nil, fmt.Errorf("node platform is unavailable")
@@ -66,10 +66,7 @@ func resolveRuntimeManifest(ctx context.Context, imageID string, registryOptions
 			}
 		}
 		actual := &image.Platform{OS: config.OS, Architecture: config.Architecture, Variant: variant}
-		if actual.OS != node.OS ||
-			(actual.Architecture != node.Architecture &&
-				!(node.Architecture == "arm64" && actual.Architecture == "arm") &&
-				!(node.Architecture == "amd64" && actual.Architecture == "386")) {
+		if actual.OS != node.OS {
 			return fmt.Errorf("runtime image platform %s is incompatible with node %s", actual, node)
 		}
 		if actual.Architecture == node.Architecture && node.Variant != "" && actual.Variant != node.Variant {

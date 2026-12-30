@@ -1225,6 +1225,10 @@ func TestReconcilePods_HealthyClusterLoadsImagesOnce(t *testing.T) {
 }
 
 func TestScanPodSeparatesSameIndexByPlatform(t *testing.T) {
+	original := internal.OperatorConfig
+	t.Cleanup(func() { internal.OperatorConfig = original })
+	internal.OperatorConfig = &internal.Config{}
+
 	indexDigest := "registry.example.io/app/multiarch@sha256:index"
 	amdPod := podWith("amd-pod", "app", indexDigest)
 	armPod := podWith("arm-pod", "app", indexDigest)

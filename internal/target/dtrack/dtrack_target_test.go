@@ -885,6 +885,89 @@ func TestLoadImagesTagMode(t *testing.T) {
 	_, _ = g.LoadImages(context.Background())
 }
 
+func TestLoadImagesRejectsAmbiguousPlatformIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		tags []dtrack.Tag
+	}{
+		{name: "conflicting platforms", tags: []dtrack.Tag{{Name: "raw-image-id=alpine"}, {Name: "platform=linux/amd64"}, {Name: "platform=linux/arm64"}}},
+		{name: "conflicting images", tags: []dtrack.Tag{{Name: "raw-image-id=alpine"}, {Name: "raw-image-id=other"}, {Name: "platform=linux/amd64"}}},
+		{name: "missing platform", tags: []dtrack.Tag{{Name: "raw-image-id=alpine"}}},
+		{name: "invalid platform", tags: []dtrack.Tag{{Name: "raw-image-id=alpine"}, {Name: "platform=linux/"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tags := append([]dtrack.Tag{{Name: "kubernetes-cluster=my-cluster"}, {Name: "sbom-operator"}, {Name: "sbom-operator-uploaded"}}, tt.tags...)
+			projectUUID := uuid.New()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/v1/project" {
+					require.NoError(t, json.NewEncoder(w).Encode([]dtrack.Project{{
+						UUID: projectUUID, Name: "alpine", Version: "3.14", Tags: tags,
+					}}))
+					return
+				}
+				_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+			}))
+			defer ts.Close()
+
+			g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "my-cluster", "tag", "", "", "", true, false, "", false)
+			require.NoError(t, g.Initialize())
+			cached := map[string]map[string]map[uuid.UUID]struct{}{
+				"previous": {"default": {projectUUID: {}}},
+			}
+			g.imageProjectMap = cached
+			images, err := g.LoadImages(context.Background())
+			require.Error(t, err)
+			require.Nil(t, images)
+			require.Equal(t, map[string]map[string]map[uuid.UUID]struct{}{
+				"previous": {"default": {projectUUID: {}}},
+			}, g.imageProjectMap)
+			require.False(t, g.ownsProjectInScope(&dtrack.Project{Tags: tags}, &target.TargetImage{
+				RegistryImage: &liboci.RegistryImage{ImageID: "alpine"}, Platform: "linux/amd64",
+			}))
+		})
+	}
+}
+
+func TestCleanupDoesNotModifyProjectWithConflictingIdentity(t *testing.T) {
+	for _, conflict := range []string{"platform=linux/arm64", "raw-image-id=other"} {
+		t.Run(conflict, func(t *testing.T) {
+			projectUUID := uuid.New()
+			mutations := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v1/project/"+projectUUID.String() && r.Method == http.MethodGet:
+					require.NoError(t, json.NewEncoder(w).Encode(dtrack.Project{
+						UUID: projectUUID, Name: "app", Version: "1", Active: true,
+						Tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "kubernetes-cluster=my-cluster"},
+							{Name: "namespace=default"}, {Name: "raw-image-id=alpine"},
+							{Name: "platform=linux/amd64"}, {Name: conflict}},
+					}))
+				case r.Method != http.MethodGet:
+					mutations++
+					_, _ = w.Write([]byte(`{}`))
+				default:
+					_, _ = w.Write([]byte(`{"version":"5.0.0"}`))
+				}
+			}))
+			defer ts.Close()
+
+			g := NewDependencyTrackTarget(ts.URL, "key", "", "", "", "", "my-cluster", "tag", "", "", "", true, true, "", false)
+			require.NoError(t, g.Initialize())
+			g.imageProjectMap = map[string]map[string]map[uuid.UUID]struct{}{
+				dtrackImageKey("alpine", "linux/amd64"): {"default": {projectUUID: {}}},
+			}
+			images := []*target.TargetImage{{
+				RegistryImage: &liboci.RegistryImage{ImageID: "alpine"}, Platform: "linux/amd64", Namespace: "default",
+			}}
+			require.NoError(t, g.Remove(context.Background(), images))
+			require.NoError(t, g.Deactivate(context.Background(), images))
+			require.Zero(t, mutations)
+		})
+	}
+}
+
 func TestGetRawImageId(t *testing.T) {
 	assert.Equal(t, "", getRawImageId([]dtrack.Tag{{Name: "sbom-operator"}}))
 	assert.Equal(t, "alpine@sha256:aaa", getRawImageId([]dtrack.Tag{{Name: "raw-image-id=alpine@sha256:aaa"}}))
@@ -978,14 +1061,20 @@ func TestProcessSbomUploadsPlatformSpecificProject(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	g := NewDependencyTrackTarget(ts.URL, "apikey", "", "", "", "", "my-cluster", "tag", "", "", "", true, false, "", false)
+	g := NewDependencyTrackTarget(ts.URL, "apikey", "", "", "", "", "my-cluster", "tag", "", "", "", true, false, "", false).
+		WithTemplatedTags([]string{"platform=spoofed", "raw-image-id=spoofed", "team-template=inventory"})
+	require.NoError(t, g.ValidateConfig())
 	require.NoError(t, g.Initialize())
 	g.imageProjectMap = make(map[string]map[string]map[uuid.UUID]struct{})
 
 	err := g.ProcessSbom(context.Background(), &target.TargetContext{
-		Image:      &liboci.RegistryImage{ImageID: "alpine:3.14", Image: "alpine:3.14"},
-		Platform:   "linux/amd64",
-		Pod:        &libk8s_real.PodInfo{PodNamespace: "default"},
+		Image:    &liboci.RegistryImage{ImageID: "alpine:3.14", Image: "alpine:3.14"},
+		Platform: "linux/amd64",
+		Pod: &libk8s_real.PodInfo{PodNamespace: "default", Labels: map[string]string{
+			"platform": "spoofed", "raw-image-id": "spoofed", "kubernetes-cluster": "other",
+			"namespace": "other", "deployed-stage": "other", "sbom-scope": "other",
+			"sbom-operator": "other", "sbom-operator-uploaded": "other", "team": "inventory",
+		}},
 		Containers: []*libk8s_real.ContainerInfo{{Name: "alpine"}},
 		Attestation: &oci.AttestationSbom{
 			MediaType: oci.CycloneDXJSONMediaType,
@@ -1006,6 +1095,16 @@ func TestProcessSbomUploadsPlatformSpecificProject(t *testing.T) {
 	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "platform=linux/amd64"})
 	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "raw-image-id=alpine:3.14"})
 	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "sbom-operator-uploaded"})
+	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "team=inventory"})
+	assert.Contains(t, projectUpdate.Tags, dtrack.Tag{Name: "team-template=inventory"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "platform=spoofed"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "raw-image-id=spoofed"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "kubernetes-cluster=other"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "namespace=other"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "deployed-stage=other"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "sbom-scope=other"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "sbom-operator=other"})
+	assert.NotContains(t, projectUpdate.Tags, dtrack.Tag{Name: "sbom-operator-uploaded=other"})
 }
 
 func TestProcessSbomRejectsUnownedPlatformProject(t *testing.T) {
@@ -1019,6 +1118,8 @@ func TestProcessSbomRejectsUnownedPlatformProject(t *testing.T) {
 		{name: "other cluster", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=other"}}},
 		{name: "other platform", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/arm64"}, {Name: "kubernetes-cluster=my-cluster"}}},
 		{name: "other image", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=other"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}},
+		{name: "conflicting platforms", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "platform=linux/arm64"}, {Name: "kubernetes-cluster=my-cluster"}}},
+		{name: "conflicting images", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "raw-image-id=other"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}},
 		{name: "other parent", tags: []dtrack.Tag{{Name: "sbom-operator"}, {Name: "raw-image-id=alpine:3.14"}, {Name: "platform=linux/amd64"}, {Name: "kubernetes-cluster=my-cluster"}}, parent: &dtrack.ParentRef{UUID: uuid.New()}},
 		{name: "lookup failure", status: http.StatusForbidden},
 	}

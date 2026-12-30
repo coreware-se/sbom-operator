@@ -131,6 +131,72 @@ func TestPodAgentClientBindsTokenToTLSPeer(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPodAgentClientRotatesCredentialsAndIdentity(t *testing.T) {
+	dir := t.TempDir()
+	serverFile := filepath.Join(dir, "server.pem")
+	tokenCertFile := filepath.Join(dir, "token-cert.pem")
+	clientFile := filepath.Join(dir, "client.pem")
+	caFile := filepath.Join(dir, "ca.pem")
+	serverCert, clientCert, _, ca := agentTestCertificates(t, "spiffe://example/operator")
+	writeIdentityBundle(t, serverFile, serverCert)
+	writeIdentityBundle(t, tokenCertFile, serverCert)
+	writeIdentityBundle(t, clientFile, clientCert)
+	require.NoError(t, os.WriteFile(caFile, ca, 0600))
+
+	api := fake.NewClientset()
+	api.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+		request := action.(ktesting.CreateAction).GetObject().(*authv1.TokenRequest)
+		return true, &authv1.TokenRequest{Status: authv1.TokenRequestStatus{Token: "synthetic-" + request.Spec.Audiences[0]}}, nil
+	})
+	source, err := AgentTokenSource(api.CoreV1().ServiceAccounts("security"), "agent", "agent-pod", "pod-uid", tokenCertFile)
+	require.NoError(t, err)
+	config, err := AgentTLSConfigFromFiles(serverFile, serverFile, caFile, "spiffe://example/operator")
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(AgentHandlerWithIdentity(agentReader{}, source))
+	server.TLS = config
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client, err := NewPodAgentClient(clientFile, clientFile, caFile, func(context.Context, string) (AgentEndpoint, error) {
+		return AgentEndpoint{
+			Address: strings.TrimPrefix(server.URL, "https://"), ServerName: "node.example",
+			Verify: func(_ context.Context, audience, token string) error {
+				if token != "synthetic-"+audience {
+					return errors.New("identity does not match TLS peer")
+				}
+				return nil
+			},
+		}, nil
+	})
+	require.NoError(t, err)
+	resolve := func() (string, error) {
+		return client.Resolve(context.Background(), "worker3", strings.Repeat("a", 64))
+	}
+	digest, err := resolve()
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+strings.Repeat("a", 64), digest)
+
+	newServerCert, newClientCert, _, newCA := agentTestCertificates(t, "spiffe://example/operator")
+	writeIdentityBundle(t, serverFile, newServerCert)
+	writeIdentityBundle(t, tokenCertFile, newServerCert)
+	_, err = resolve()
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "synthetic-")
+
+	writeIdentityBundle(t, clientFile, newClientCert)
+	require.NoError(t, os.WriteFile(caFile, newCA, 0600))
+	digest, err = resolve()
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+strings.Repeat("a", 64), digest)
+
+	writeIdentityBundle(t, tokenCertFile, serverCert)
+	_, err = resolve()
+	require.ErrorContains(t, err, "identity verification failed")
+	require.NotContains(t, err.Error(), "synthetic-")
+	writeIdentityBundle(t, tokenCertFile, newServerCert)
+	_, err = resolve()
+	require.NoError(t, err)
+}
+
 func TestAgentHandlerWithIdentityFailsClosed(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/evidence",
 		strings.NewReader(`{"containerID":"`+strings.Repeat("a", 64)+`"}`))

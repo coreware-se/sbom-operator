@@ -363,7 +363,8 @@ func TestPlatformRegistryIndexSelectsChildManifest(t *testing.T) {
 		for _, test := range []struct {
 			node, arch string
 			img        v1.Image
-		}{{"linux/amd64", "386", fallback386}, {"linux/arm64", "arm", fallbackArm}} {
+		}{{"linux/amd64", "386", fallback386}, {"linux/arm64", "arm", fallbackArm},
+			{"linux/arm64", "amd64", amd}, {"linux/amd64", "arm64", arm}} {
 			node, err := image.NewPlatform(test.node)
 			require.NoError(t, err)
 			cfg, err := test.img.ConfigName()
@@ -403,8 +404,24 @@ func TestPlatformRegistryIndexSelectsChildManifest(t *testing.T) {
 		require.Error(t, err)
 		amdNode, err := image.NewPlatform("linux/amd64")
 		require.NoError(t, err)
-		_, err = resolveRuntimeManifest(context.Background(), fallbackRef.String(), options, amdNode, fallbackConfig.String())
-		require.Error(t, err)
+		resolved, err := resolveRuntimeManifest(context.Background(), fallbackRef.String(), options, amdNode, fallbackConfig.String())
+		require.NoError(t, err)
+		require.Equal(t, "arm", resolved.platform.Architecture)
+
+		singleRef, err := name.NewTag(ref.Context().Name()+":single-arm64", name.Insecure)
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(singleRef, arm, remote.WithAuth(&authn.Basic{Username: "testuser", Password: "testpass"})))
+		resolved, err = resolveRuntimeManifest(context.Background(), singleRef.String(), options, amdNode, armConfig.String())
+		require.NoError(t, err)
+		require.Equal(t, "arm64", resolved.platform.Architecture)
+		require.Equal(t, armDigest.String(), resolved.digest)
+
+		windowsNode, err := image.NewPlatform("windows/amd64")
+		require.NoError(t, err)
+		_, err = resolveRuntimeManifest(context.Background(), fallbackRef.String(), options, windowsNode, armConfig.String())
+		require.ErrorContains(t, err, "incompatible with node")
+		_, err = resolveRuntimeManifest(context.Background(), singleRef.String(), options, windowsNode, armConfig.String())
+		require.ErrorContains(t, err, "incompatible with node")
 
 		otherManifest := mutate.Annotations(amd, map[string]string{"fixture": "different manifest"}).(v1.Image)
 		collision := mutate.AppendManifests(empty.Index,

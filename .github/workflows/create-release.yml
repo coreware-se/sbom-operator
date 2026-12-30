@@ -8,66 +8,54 @@ on:
         required: true
 
 permissions:
-  actions: read
-  contents: write
-  id-token: write
-  packages: write
-  pull-requests: write
+  contents: read
 
 jobs:
+  release-source-guard:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require the trusted fork, main branch, and a valid version
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$RELEASE_REPOSITORY" != "coreware-se/sbom-operator" ]]; then
+            echo "Releases are restricted to coreware-se/sbom-operator" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_REF" != "refs/heads/main" ]]; then
+            echo "Releases must be dispatched from main" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_REF_PROTECTED" != "true" ]]; then
+            echo "Releases require branch protection or a ruleset on main" >&2
+            exit 1
+          fi
+          if [[ ! "$RELEASE_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+            echo "Version must be a semantic version, optionally with a v prefix or prerelease" >&2
+            exit 1
+          fi
+
   release:
+    needs: [release-source-guard]
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      packages: write
     uses: ckotzbauer/actions-toolkit/.github/workflows/toolkit-release-goreleaser.yml@6e7ef592313184986c690f8b3951e51e091e51a2 # 0.58.4
     with:
       version: ${{ github.event.inputs.version }}
+      go-version: "1.26.8"
       docker-platforms: linux/amd64,linux/arm64
       docker-tags: |
-        ghcr.io/ckotzbauer/sbom-operator:${{ github.event.inputs.version }}
-        ghcr.io/ckotzbauer/sbom-operator:latest
-      cosign-repository: ghcr.io/ckotzbauer/sbom-operator-metadata
+        ghcr.io/coreware-se/sbom-operator:${{ github.event.inputs.version }}
+        ${{ !contains(inputs.version, '-') && 'ghcr.io/coreware-se/sbom-operator:latest' || '' }}
+      cosign-repository: ghcr.io/coreware-se/sbom-operator
     secrets:
       token: ${{ secrets.GITHUB_TOKEN }}
       pat: ${{ secrets.REPO_ACCESS }}
       ghcr-password: ${{ secrets.GHCR_PASSWORD }}
-
-  job-image-vcn:
-    uses: ckotzbauer/sbom-operator/.github/workflows/release-job-image.yml@28c8772d3468cbcbdbc4e3dbf2ff698d86db219a # main
-    needs: [release]
-    with:
-      version: ${{ github.event.inputs.version }}
-      job-image: vcn
-      docker-platforms: linux/amd64
-      docker-tags: |
-        ghcr.io/ckotzbauer/sbom-operator/vcn:${{ github.event.inputs.version }}
-        ghcr.io/ckotzbauer/sbom-operator/vcn:latest
-      cosign-repository: ghcr.io/ckotzbauer/sbom-operator-metadata
-    secrets:
-      token: ${{ secrets.GITHUB_TOKEN }}
-      pat: ${{ secrets.REPO_ACCESS }}
-      ghcr-password: ${{ secrets.GHCR_PASSWORD }}
-
-  get-digest:
-    needs: [job-image-vcn]
-    runs-on: ubuntu-latest
-    outputs:
-      digest: ${{ steps.digest.outputs.digest }}
-    steps:
-      - name: Setup Crane
-        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
-
-      - name: Get image digest
-        id: digest
-        env:
-          GHCR_PASSWORD: ${{ secrets.GHCR_PASSWORD }}
-        run: |
-          crane auth login ghcr.io -u ${{ github.actor }} -p "${GHCR_PASSWORD}"
-          DIGEST=$(crane digest "ghcr.io/ckotzbauer/sbom-operator:${{ github.event.inputs.version }}")
-          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
-
-  bump-chart:
-    needs: [get-digest]
-    uses: ckotzbauer/helm-charts/.github/workflows/bump-chart.yaml@06a9ee92780f61bce3fa729c1bb85dd30612c528 # main
-    with:
-      chart: sbom-operator
-      app-version: ${{ github.event.inputs.version }}
-      image-digest: ${{ needs.get-digest.outputs.digest }}
-    secrets: inherit

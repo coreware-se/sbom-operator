@@ -41,7 +41,7 @@ spec:
         - name: agent
           image: "@@AGENT_IMAGE_INDEX_DIGEST@@"
           args:
-            - --containerd-socket=/run/node-agent/containerd.sock
+            - --evidence-socket=/run/node-agent/evidence.sock
             - --listen=:9443
             - --tls-cert=/var/run/node-agent/tls/bundle.pem
             - --tls-key=/var/run/node-agent/tls/bundle.pem
@@ -68,8 +68,17 @@ spec:
             - name: https
               containerPort: 9443
           readinessProbe:
-            tcpSocket:
-              port: https
+            exec:
+              command:
+                - /usr/local/bin/sbom-node-agent
+                - --readiness-check
+                - --evidence-socket=/run/node-agent/evidence.sock
+                - --readiness-address=127.0.0.1:9443
+                - --tls-cert=/var/run/node-agent/tls/bundle.pem
+                - --tls-key=/var/run/node-agent/tls/bundle.pem
+                - --client-ca=/var/run/node-agent/client-ca/ca.crt
+                - --client-uri=@@OPERATOR_CLIENT_URI@@
+            timeoutSeconds: 5
           resources:
             requests:
               cpu: 50m
@@ -83,8 +92,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: containerd
-              mountPath: /run/node-agent/containerd.sock
+            - name: evidence-proxy
+              mountPath: /run/node-agent
               readOnly: true
             - name: identity
               mountPath: /var/run/node-agent/tls
@@ -95,11 +104,49 @@ spec:
             - name: kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
+        - name: evidence-proxy
+          image: "@@AGENT_IMAGE_INDEX_DIGEST@@"
+          command:
+            - /usr/local/bin/sbom-node-proxy
+          args:
+            - --containerd-socket=/run/containerd/containerd.sock
+            - --evidence-socket=/run/node-agent/evidence.sock
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/sbom-node-proxy
+                - --readiness-check
+                - --containerd-socket=/run/containerd/containerd.sock
+                - --evidence-socket=/run/node-agent/evidence.sock
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: containerd
+              mountPath: /run/containerd/containerd.sock
+              readOnly: true
+            - name: evidence-proxy
+              mountPath: /run/node-agent
       volumes:
         - name: containerd
           hostPath:
             path: "@@CONTAINERD_SOCKET_PATH@@"
             type: Socket
+        - name: evidence-proxy
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
         - name: identity
           projected:
             defaultMode: 0440
